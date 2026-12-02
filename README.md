@@ -2,6 +2,7 @@
 ==========================================================
 
 [![GitHub release](https://img.shields.io/github/v/release/grenaud/ROHan)](https://github.com/grenaud/ROHan/releases/latest)
+[![Ubuntu PPA](https://img.shields.io/badge/Ubuntu%20PPA-grenaud%2Frohan-E95420.svg?logo=ubuntu&logoColor=white)](https://launchpad.net/~grenaud/+archive/ubuntu/rohan)
 [![License](https://img.shields.io/github/license/grenaud/ROHan)](LICENSE)
 [![DOI](https://img.shields.io/badge/DOI-10.1534%2Fgenetics.119.302057-blue.svg)](https://doi.org/10.1534/genetics.119.302057)
 
@@ -29,6 +30,16 @@ ROHan aims at:
 3) using both 1) and 2), provide a global rate of heterozygosity
 
 Please refer to the LICENSE file for license information.
+
+Installing from the Ubuntu PPA:
+----------------------
+On Ubuntu 24.04 LTS (noble), install rohan from the author's [Launchpad PPA](https://launchpad.net/~grenaud/+archive/ubuntu/rohan):
+
+    sudo add-apt-repository ppa:grenaud/rohan
+    sudo apt update
+    sudo apt install rohan
+
+The package installs the `rohan` command (it runs ROHan with its bundled `bam2prof` and `estimateDamage.pl`).
 
 Downloading:
 ----------------------
