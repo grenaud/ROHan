@@ -33,7 +33,7 @@ Please refer to the LICENSE file for license information.
 
 Installing from the Ubuntu PPA:
 ----------------------
-On Ubuntu 24.04 LTS (noble), install rohan from the author's [Launchpad PPA](https://launchpad.net/~grenaud/+archive/ubuntu/rohan):
+On Ubuntu 24.04 LTS (noble) and 26.04 (resolute), install rohan from the author's [Launchpad PPA](https://launchpad.net/~grenaud/+archive/ubuntu/rohan):
 
     sudo add-apt-repository ppa:grenaud/rohan
     sudo apt update
