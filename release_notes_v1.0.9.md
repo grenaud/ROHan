@@ -13,3 +13,32 @@ On x86-64, all 2,500 values of the 50 tables decode to exactly the same bits as 
 ## Also
 
 * No change to the command line, the output formats or the x86-64 results.
+
+## Downloading
+
+Two statically linked builds are attached. Unpack one and run `bin/rohan` from inside the unpacked directory:
+
+* `rohan-v1.0.9-linux-x86_64.tar.gz`
+* `rohan-v1.0.9-linux-aarch64.tar.gz` (new). It is cross-compiled; the 20-check test passes on it under qemu. It has not been run on ARM hardware.
+
+```bash
+tar xzf rohan-v1.0.9-linux-x86_64.tar.gz
+cd rohan-v1.0.9-linux-x86_64
+./bin/rohan --help
+```
+
+ROHan finds its deamination, error, base-frequency and pre-computed coverage files relative to the binary, so keep the directory intact rather than copying `bin/rohan` out on its own.
+
+sha256:
+```
+7fe3f0fe3b98090629024ad84544c1ceae50a689b795c1c3d1be48ab28fd7043  rohan-v1.0.9-linux-x86_64.tar.gz
+2881f83e27a93d2c62975c7fe74cbb5f02a44c4616ce1bf15107c066f696e411  rohan-v1.0.9-linux-aarch64.tar.gz
+```
+
+To build from source instead:
+
+```bash
+git pull
+make
+make test
+```
