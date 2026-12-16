@@ -350,9 +350,17 @@ void populatedCoverateVectorSingle(const string  directoryProgram,vector<long do
     // in.read((char *) &sizeld, sizeof(sizeld) );
     //cerr<<"size long double "<<int(sizeld)<<endl;
     for(int cov=1;cov<=maxcov;cov++){
-        long double fnum;
-	//cerr<<sizeof(fnum)<<endl;
-        in.read((char *) &fnum, sizeof(fnum) );
+        //the .bin files hold x87 80-bit extended values, each padded to 16 bytes (raw x86-64
+        //long double). Decode the bytes explicitly so this does not depend on the
+        //platform's long double format (binary128 on aarch64, 80-bit on x86-64).
+        unsigned char ldbytes[16];
+        in.read((char *) ldbytes, 16 );
+        uint64_t mant=0;
+        for(int b=0;b<8;b++) mant |= uint64_t(ldbytes[b])<<(8*b);
+        int signexp = int(ldbytes[8]) | (int(ldbytes[9])<<8);
+        int expo    = signexp & 0x7fff;
+        long double fnum = (expo==0 && mant==0) ? 0.0L : ldexpl((long double)mant, expo-16383-63);
+        if(signexp & 0x8000) fnum = -fnum;
 
 #ifdef DEBUGCOV
 	cerr<<cov<<" cov = "<<fnum<<endl;
