@@ -300,7 +300,7 @@ BibTeX:
   volume    = {212},
   number    = {3},
   pages     = {587--614},
-  publisher = {Oxford University Press},
+  publisher = {{Oxford University Press}},
   doi       = {10.1534/genetics.119.302057},
   url       = {https://doi.org/10.1534/genetics.119.302057}
 }
