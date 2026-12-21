@@ -23,12 +23,22 @@ human_g1k_v37.masked.fa.fai: human_g1k_v37.masked.fa
 	samtools faidx human_g1k_v37.masked.fa
 
 
-HG02891.summary.txt: human_g1k_v37.masked.fa.fai HG02891.21.bam.bai
-	../bin/rohan   --auto autosomes  --err  ../illuminaProf/error.prof  -t  4  -o  HG02891  human_g1k_v37.masked.fa HG02891.21.bam	
+#Both BAM files only have chromosome 21. rohan computes the coverage on a few random windows from
+#the chromosomes in --auto: with all the autosomes, most runs stop with "No data was found".
+chr21.autosomes:
+	echo 21 > $@
+
+HG02891.summary.txt: human_g1k_v37.masked.fa.fai HG02891.21.bam.bai chr21.autosomes
+	../bin/rohan   --auto chr21.autosomes  --err  ../illuminaProf/error.prof  -t  4  -o  HG02891  human_g1k_v37.masked.fa HG02891.21.bam	
 
 
+#"-minq 0" on purpose: the quality scores of the potentially damaged bases in this BAM file
+#were lowered artificially. With a cutoff those bases are ignored, the C->T rate of the first
+#base becomes 0 and its T->A rate 33%. See the README.
+#This needs a bam2prof which honors -5p/-3p and reads from stdin. If it stops with "need to
+#specify mode", your copy is old: delete the bam2prof/ directory and run make at the top level.
 Loschbour.hg19_1000g.5p.prof: Loschbour.hg19_1000g.chr21.bam.bai
-	samtools view -F1 -h -q 30 Loschbour.hg19_1000g.chr21.bam| awk '{if( substr($$1,1,1)=="@"  || length($$10)>45){ print $$0; }}'  | head -n 1000000 | samtools view -bS - | ../bam2prof/bam2prof -5p Loschbour.hg19_1000g.5p.prof -3p Loschbour.hg19_1000g.3p.prof -minq 30  -length 40  - 
+	samtools view -F1 -h -q 30 Loschbour.hg19_1000g.chr21.bam| awk '{if( substr($$1,1,1)=="@"  || length($$10)>45){ print $$0; }}'  | head -n 1000000 | samtools view -bS - | ../bam2prof/bam2prof -5p Loschbour.hg19_1000g.5p.prof -3p Loschbour.hg19_1000g.3p.prof -minq 0  -length 40  - 
 
 
 Loschbour.hg19_1000g.chr21.bam.bai:
@@ -36,14 +46,14 @@ Loschbour.hg19_1000g.chr21.bam.bai:
 	wget --no-check-certificate -O Loschbour.hg19_1000g.chr21.bam.bai https://www.dropbox.com/s/nhdvjcr1no71re3/Loschbour.hg19_1000g.chr21.bam.bai?dl=0
 
 
-Loschbour.hg19_1000g.summary.txt: Loschbour.hg19_1000g.chr21.bam.bai Loschbour.hg19_1000g.5p.prof Loschbour.hg19_1000g.chr21.bam.bai  human_g1k_v37.masked.fa.fai
-	../bin/rohan --rohmu 5e-5 --deam5p Loschbour.hg19_1000g.5p.prof --deam3p Loschbour.hg19_1000g.3p.prof --out Loschbour.hg19_1000g --auto autosomes  --err ../illuminaProf/error.prof human_g1k_v37.masked.fa Loschbour.hg19_1000g.chr21.bam
+Loschbour.hg19_1000g.summary.txt: Loschbour.hg19_1000g.chr21.bam.bai Loschbour.hg19_1000g.5p.prof Loschbour.hg19_1000g.chr21.bam.bai  human_g1k_v37.masked.fa.fai chr21.autosomes
+	../bin/rohan --rohmu 5e-5 --deam5p Loschbour.hg19_1000g.5p.prof --deam3p Loschbour.hg19_1000g.3p.prof --out Loschbour.hg19_1000g --auto chr21.autosomes  --err ../illuminaProf/error.prof human_g1k_v37.masked.fa Loschbour.hg19_1000g.chr21.bam
 
 
 
 ############################################################################
 #  make test: a self contained end-to-end test, run it from the top level  #
-#  directory with "make test".  Takes a few minutes and needs no network   #
+#  directory with "make test".  Takes under a minute and needs no network  #
 #  access: simulateTestData.py simulates a diploid chromosome with a known #
 #  heterozygosity rate and one known run of homozygosity, rohan is run on  #
 #  it and checkTestResults.py compares the results against what was        #
@@ -52,6 +62,8 @@ Loschbour.hg19_1000g.summary.txt: Loschbour.hg19_1000g.chr21.bam.bai Loschbour.h
 
 TESTPREFIX   = simulated
 TESTOUT      = simulated.rohan
+#second run of the HMM, on the same local het. estimates but with --rohmu auto
+TESTOUTAUTO  = simulated.rohmuauto
 TESTCHR      = testchr
 TESTLENGTH   = 3000000
 #the ROH is a whole number of windows so that rohan can recover it exactly
@@ -61,12 +73,11 @@ TESTTHETA    = 1e-3
 TESTCOV      = 8
 TESTWINDOW   = 500000
 #fewer chains than the 50,000 default: enough for a 6 window genome and it
-#keeps the test down to a few minutes
+#keeps the test short
 TESTCHAINS   = 10000
 TESTTHREADS  = 4
-#seed for the simulation, and the one handed to rohan --seed.  Note that the
-#local het. estimates still vary slightly between runs, so checkTestResults.py
-#compares against the truth with a tolerance rather than byte for byte.
+#seed for the simulation, and the one handed to rohan --seed.  checkTestResults.py
+#compares against the simulated truth, hence with a tolerance rather than byte for byte.
 TESTSEED     = 42
 
 SAMTOOLS     = ../lib/samtools/samtools
@@ -89,9 +100,15 @@ test: $(TESTPREFIX).bam
 	$(ROHAN) --size $(TESTWINDOW) --chains $(TESTCHAINS) --seed $(TESTSEED) --auto $(TESTPREFIX).autosomes --err ../illuminaProf/error.prof -t $(TESTTHREADS) -o $(TESTOUT) $(TESTPREFIX).fa $(TESTPREFIX).bam
 	@echo ""
 	python3 checkTestResults.py --prefix $(TESTOUT) --truth $(TESTPREFIX).truth.txt --roh-start $(TESTROHSTART) --roh-end $(TESTROHEND) --theta $(TESTTHETA)
+	@echo ""
+	cp $(TESTOUT).hEst.gz $(TESTOUTAUTO).hEst.gz
+	cp $(TESTOUT).rginfo.gz $(TESTOUTAUTO).rginfo.gz
+	$(ROHAN) --hmm --rohmu auto --size $(TESTWINDOW) --chains $(TESTCHAINS) --seed $(TESTSEED) --auto $(TESTPREFIX).autosomes -o $(TESTOUTAUTO) $(TESTPREFIX).fa $(TESTPREFIX).bam
+	@echo ""
+	python3 checkTestResults.py --prefix $(TESTOUTAUTO) --truth $(TESTPREFIX).truth.txt --roh-start $(TESTROHSTART) --roh-end $(TESTROHEND) --theta $(TESTTHETA) --rohmu-auto
 
 test-clean:
 	rm -f $(TESTPREFIX).fa $(TESTPREFIX).fa.fai $(TESTPREFIX).sam $(TESTPREFIX).bam $(TESTPREFIX).bam.bai $(TESTPREFIX).truth.txt $(TESTPREFIX).autosomes
-	rm -f $(TESTOUT).*
+	rm -f $(TESTOUT).* $(TESTOUTAUTO).*
 
 .PHONY: all test test-clean

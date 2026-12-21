@@ -94,7 +94,7 @@ To check that your build works, type:
 make test
 ```
 
-This takes a few minutes and needs no internet access. It simulates a diploid chromosome of 3 Mbp at 8X coverage with a heterozygosity rate of 1e-3 and a single 1 Mbp run of homozygosity in the middle, runs ROHan on it and compares the results against what was simulated. The test passes if ROHan recovers the local and genome-wide heterozygosity rates and the position of the ROH. The files it produces live in testData/ and are removed by "make clean".
+This takes less than a minute and needs no internet access. It simulates a diploid chromosome of 3 Mbp at 8X coverage with a heterozygosity rate of 1e-3 and a single 1 Mbp run of homozygosity in the middle, runs ROHan on it, with the default --rohmu and then with --rohmu auto, and compares the results against what was simulated. The test passes if ROHan recovers the local and genome-wide heterozygosity rates and the position of the ROH. The files it produces live in testData/ and are removed by "make clean".
 
 The parameters of the simulation are at the bottom of testData/Makefile if you want to try harder cases (lower coverage, a smaller ROH, a lower heterozygosity rate). To re-generate the data after changing them, run "make -C testData/ test-clean" first.
 
@@ -160,17 +160,19 @@ ii) Use the script to estimate damage by masking polymorphic positions, this is 
 
 6) Run ROHan, for modern samples run:
 
-     rohan --rohmu 2e-5   -o  [output prefix]  [reference genome]  [BAM file]
+     rohan --rohmu auto   -o  [output prefix]  [reference genome]  [BAM file]
 
 For ancient samples run:
 
-     rohan --rohmu 2e-5 --deam5p  deamfile.5p.prof  --deam3p  deamfile.3p.prof    -o  [output prefix]  [reference genome]  [BAM file]
+     rohan --rohmu auto --deam5p  deamfile.5p.prof  --deam3p  deamfile.3p.prof    -o  [output prefix]  [reference genome]  [BAM file]
 
 where deamfile.5p.prof and deamfile.3p.prof are the substitution rates due to aDNA damage and not due to sequencing errors. You can add more threads in the calculation using "-t". Be aware that as this is a full likelihood model, the data needs to live in memory and therefore, using multiple threads can result in higher memory usage.
 
+The "--rohmu" parameter is the rate of heterozygosity expected inside of ROHs. It is not zero because of e.g. imperfect base qualities or mismappings, and it varies from one data set to the next. With "--rohmu auto", it is inferred from your data. You can also provide a value yourself (ex: --rohmu 2e-5), the default is 1e-5. The value which was used is reported in [output prefix].summary.txt along with a warning if it is not reliable, which can occur if the diversity of your sample is low, see the FAQ.
+
 If a mappability track was used, you can add the option: --map to filter wrt to mappable regions.
 
-7) Inspect your results. Refer to [output prefix].het_1_X.pdf and [output prefix].hmm_1_X.pdf, if there are regions labeled as non ROH despite the fact that they clearly show a depression in heterozygosity, re-run using --hmm and a higher value of --rohmu (e.g. for the example above, one could run using 5e-5).
+7) Inspect your results. Refer to [output prefix].het_1_X.pdf and [output prefix].hmm_1_X.pdf, if there are regions labeled as non ROH despite the fact that they clearly show a depression in heterozygosity, re-run using "--hmm --rohmu auto" if you had not used "--rohmu auto" or with a higher value of --rohmu (e.g. 5e-5). The "--hmm" option reuses the local estimates of heterozygosity, it takes less than a minute even for a large genome.
 
 8) For ancient samples, if the result if really unexpected, you can re-run using --tvonly which will limit the estimate to transversions, the heterozygosity needs to be multiplied by (Ts/Tv+1) (ex: if Ts/Tv  = 2.1, multiply the results it by 3.1). This estimate can be an underestimate due to the lack of data.
 
@@ -237,7 +239,7 @@ FAQ
 
 ### The heterozygosity step sits at 0% and the .hEst.gz file does not grow, has it hung?
 
-- Almost certainly not, it is just slow, and neither of the two things you are watching can show you otherwise. ROHan estimates heterozygosity in every window in turn, and on a 3 Gbp genome the default 1 Mbp windows come to a few thousand of them. Measured on such an assembly (2.9 Gbp, 4,235 windows) with four threads on four cores, the progress bar took 42 minutes to move from 0% to 1%; on a single thread it is a few hours before the first percent appears. The file is worse: ".hEst.gz" is written through bgzip, which does not put anything on disk until 64 kbytes of text have accumulated, and a window is only about 70 bytes, so the file stays at exactly zero bytes for the first ~936 windows however well the run is going. From v1.0.5 onwards ROHan prints the number of windows and counts them off individually, which is the number to watch. This step is the bulk of the run time and it parallelizes well, so use "-t" with as many cores as you have, and note that memory scales with it (1.3 GB resident at "-t 4" on the genome above), so ask your scheduler for enough. "--auto" with a list of your assembled chromosomes also avoids spending time on unplaced scaffolds.
+- Almost certainly not, it is just slow, and neither of the two things you are watching can show you otherwise. ROHan estimates heterozygosity in every window in turn, and on a 3 Gbp genome the default 1 Mbp windows come to a few thousand of them. Since v1.1.0, ROHan estimates the rate of a window in a few iterations over a much smaller summary of the data and is considerably faster, the following applies to v1.0.9 and earlier. Measured on such an assembly (2.9 Gbp, 4,235 windows) with four threads on four cores, the progress bar took 42 minutes to move from 0% to 1%; on a single thread it is a few hours before the first percent appears. The file is worse: ".hEst.gz" is written through bgzip, which does not put anything on disk until 64 kbytes of text have accumulated, and a window is only about 70 bytes, so the file stays at exactly zero bytes for the first ~936 windows however well the run is going. From v1.0.5 onwards ROHan prints the number of windows and counts them off individually, which is the number to watch. This step is the bulk of the run time and it parallelizes well, so use "-t" with as many cores as you have, and note that memory scales with it (1.3 GB resident at "-t 4" on the genome above), so ask your scheduler for enough. "--auto" with a list of your assembled chromosomes also avoids spending time on unplaced scaffolds.
 
 ### Why do I have such huge confidence intervals for potential ROH regions?
 
@@ -246,7 +248,22 @@ This is normal, as we use the second derivative for the confidence intervals, th
 
 ### I have regions that have clear signs of being runs of homozygosity however they do not get flagged as such, why?
 
-It is possible that you have genuine ROH but if you have a slight overestimate of the rate of local heterozygosity do to him properly calibrated weapon qualities or  base qualities. Therefore such regions will not be flagged as being ROHs. It is advisable to rerun with --rohmu XXX where XXX is the "heterozygosity rate" in ROH regions you are willing to tolerate
+It is possible that you have genuine ROH but if you have a slight overestimate of the rate of local heterozygosity do to him properly calibrated weapon qualities or  base qualities. Therefore such regions will not be flagged as being ROHs. Re-run with "--hmm --rohmu auto" to infer the "heterozygosity rate" in ROH regions from your data, or with "--hmm --rohmu XXX" where XXX is the rate you are willing to tolerate.
+
+### How does "--rohmu auto" work?
+
+- The rate of heterozygosity in ROHs is treated as an unknown parameter of the HMM, like the rate outside of ROHs. ROHan finds the most likely combination of parameters given the local point estimates of heterozygosity, then runs the usual MCMC with this value of rohmu. It amounts to the average rate over the windows, weighted by the probability that each is in a ROH.
+- It is never below the default (1e-5). It cannot exceed a fifth of the rate outside of ROHs nor "--minss1M" (80 segregating sites per 1Mbp, hence 8e-5, by default).
+- The default value counts as one additional window in a ROH. It stabilizes the estimate if there are very few ROHs, several windows in ROHs are needed to infer a high rate. If there are none, the default is used.
+- The default is also used, with a warning, if the data cannot tell ROHs apart from the rest of the genome, for instance if every window has the same low rate. This is the case for a genome that is entirely in ROHs but also for a population with a very low diversity.
+
+### When should I be careful with "--rohmu auto"?
+
+- A higher rohmu finds more ROHs but a region with a low diversity which is not a ROH (ex: a selective sweep) looks like a ROH with a high background rate. In simulations of genomes without any ROH where the diversity was low or varied a lot along the chromosomes, "--rohmu auto" flagged more regions as ROHs than the default. Most of the time, the summary then warns that the highest rate allowed was reached. The same happened on a real genome at 6X coverage (HG02891, 1000 Genomes): "--rohmu auto" called 4 Mbp of ROH, along with this warning, where neither the default nor the original publication found any. Inspect the plots in this case, and compare with "--hmm --rohmu 1e-5" if in doubt.
+
+### Why are some windows "NA" in [output prefix].hEst.gz?
+
+- There is not enough data in the window to say anything about its rate of heterozygosity, for instance if every read has a mapping quality of 0. Such windows are not used by the HMM. If there are many, use larger windows (see "--size").
 
 ### What are the 3 different lines on the HMM plot?
 
@@ -270,7 +287,7 @@ and then pass "mappable.bed" to --map. The same applies to --bed.
 
 ### I get slightly different results every time I run on the same data, why?
 
-- The HMM parameters are optimized using a Markov Chain Monte Carlo, which starts from a random point. The seed is taken from the wall clock and reported both on stderr and in [output prefix].summary.txt, re-running with "--seed [that seed]" reproduces the MCMC. Note that the local heterozygosity estimates still vary in the last few digits from one run to the next, so runs are not bit for bit identical even with the same seed.
+- The HMM parameters are optimized using a Markov Chain Monte Carlo, which starts from a random point. The seed is taken from the wall clock and reported both on stderr and in [output prefix].summary.txt, re-running with "--seed [that seed]" reproduces the MCMC. The local heterozygosity estimates do not depend on the seed. In v1.0.9 and earlier, these also varied slightly from one run to the next even with the same seed, because the search for the most likely rate started from a random point and stopped close to, but not at, the maximum.
 
 
 ### The percentage of classified segments does not sum up to one (100%), why?

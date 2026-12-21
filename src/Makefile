@@ -43,10 +43,10 @@ sitesPlusGeno:	sitesPlusGeno.o ../lib/libgab/libgab.a   ../lib/libgab/gzstream/l
 
 #the LDLIBS members are order-only prerequisites: they must be built first but
 #must stay out of $^, otherwise bedidx.o lands on the link line twice
-../bin/rohan:       rohan.o PdfWriter.o Hmm.o HmmState.o DataChunk.o DataToWrite.o GenoResults.o PositionResult.o miscfunc.o  GenomicWindows.o GenomicRange.o  ../lib/libgab/FastQObj.o ../lib/libgab/FastQParser.o ../lib/libharu/src/.libs/libhpdf.a ../lib/libgab/libgab.a  ../lib/libgab/gzstream/libgzstream.a  | ../lib/htslib/libhts.a ../lib/samtools/bedidx.o
+../bin/rohan:       rohan.o PdfWriter.o Hmm.o HmmState.o HmmLikelihood.o RohMuEstimator.o HetRateMLE.o DataChunk.o DataToWrite.o GenoResults.o PositionResult.o miscfunc.o  GenomicWindows.o GenomicRange.o  ../lib/libgab/FastQObj.o ../lib/libgab/FastQParser.o ../lib/libharu/src/.libs/libhpdf.a ../lib/libgab/libgab.a  ../lib/libgab/gzstream/libgzstream.a  | ../lib/htslib/libhts.a ../lib/samtools/bedidx.o
 	${CXX} -o $@ $^ $(LDLIBS) $(LDFLAGS)
 
-static:       rohan.o PdfWriter.o Hmm.o HmmState.o DataChunk.o DataToWrite.o GenoResults.o PositionResult.o miscfunc.o  GenomicWindows.o GenomicRange.o  ../lib/libgab/FastQObj.o ../lib/libgab/FastQParser.o ../lib/libharu/src/.libs/libhpdf.a ../lib/libgab/libgab.a  ../lib/libgab/gzstream/libgzstream.a  | ../lib/htslib/libhts.a ../lib/samtools/bedidx.o
+static:       rohan.o PdfWriter.o Hmm.o HmmState.o HmmLikelihood.o RohMuEstimator.o HetRateMLE.o DataChunk.o DataToWrite.o GenoResults.o PositionResult.o miscfunc.o  GenomicWindows.o GenomicRange.o  ../lib/libgab/FastQObj.o ../lib/libgab/FastQParser.o ../lib/libharu/src/.libs/libhpdf.a ../lib/libgab/libgab.a  ../lib/libgab/gzstream/libgzstream.a  | ../lib/htslib/libhts.a ../lib/samtools/bedidx.o
 	${CXX} -static -o ../bin/rohan $^ $(LDLIBS) $(LDFLAGS)
 
 ref2DNAprof.o:	ref2DNAprof.cpp

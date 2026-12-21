@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare a rohan run on the simulated data against what was simulated.
 
-rohan's MCMC is seeded from the wall clock (see randomProb() in libgab), so the
-output is not bit reproducible and this checks the results are within tolerance
-of the truth rather than comparing against a stored file.
+rohan's MCMC is seeded from the wall clock unless --seed is used, and the exact
+digits can vary with the platform, so this checks the results are within
+tolerance of the truth rather than comparing against a stored file.
 
 Exits 0 if every check passes, 1 otherwise.
 """
@@ -21,6 +21,9 @@ H_FACTOR = 2.0
 H_ROH_MAX = 1e-4
 # Percentage points of the genome that may be misclassified as in/out of ROH
 ROH_PERCENT_TOLERANCE = 10.0
+# The simulated ROH has next to no heterozygous sites: --rohmu auto must not go
+# above rohan's default, which is also the lowest value that it can return
+ROHMU_EXPECTED = 1e-5
 
 failures = []
 checks = 0
@@ -54,6 +57,9 @@ def parse_summary(path):
                 summary["thetaOutside"] = [float(x) for x in line.split("\t")[1:4]]
             elif line.startswith("Genome-wide theta inc. ROH:"):
                 summary["thetaAll"] = [float(x) for x in line.split("\t")[1:4]]
+            elif line.startswith("Theta in ROHs (--rohmu):"):
+                summary["rohmu"] = float(line.split(":")[1].split()[0])
+                summary["rohmuAuto"] = "(not inferred" not in line
             elif line.startswith("Segments in ROH(%)"):
                 summary["rohPercent"] = float(line.split("\t")[1].split(" ")[0])
     return summary
@@ -84,6 +90,7 @@ def main():
     parser.add_argument("--roh-start", type=int, required=True, help="0-based start of the simulated ROH")
     parser.add_argument("--roh-end", type=int, required=True, help="0-based end of the simulated ROH")
     parser.add_argument("--theta", type=float, required=True, help="simulated het. rate outside the ROH")
+    parser.add_argument("--rohmu-auto", action="store_true", help="rohan was run with --rohmu auto")
     args = parser.parse_args()
 
     truth = parse_truth(args.truth)
@@ -126,6 +133,11 @@ def main():
     summary = parse_summary(args.prefix + ".summary.txt")
     check("thetaOutside" in summary, "summary.txt reports theta outside ROH")
     check("rohPercent" in summary, "summary.txt reports the fraction in ROH")
+
+    if args.rohmu_auto:
+        check(summary.get("rohmuAuto", False), "summary.txt reports the outcome of --rohmu auto")
+        check(abs(summary.get("rohmu", 0) / ROHMU_EXPECTED - 1) < 0.01,
+              "--rohmu auto used %g, expected %g" % (summary.get("rohmu", 0), ROHMU_EXPECTED))
 
     if "rohPercent" in summary:
         check(abs(summary["rohPercent"] - trueRohPercent) <= ROH_PERCENT_TOLERANCE,

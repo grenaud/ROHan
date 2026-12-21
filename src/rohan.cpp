@@ -54,6 +54,9 @@ typedef struct {     // auxiliary data structure
 #include "PdfWriter.h"
 #include "GenomicWindows.h"
 #include "Hmm.h"
+#include "HetRateMLE.h"
+#include "HmmLikelihood.h"
+#include "RohMuEstimator.h"
 
 #define MAXCOV             50     // maximal coverage
 //#define TESTHMMSIMS
@@ -89,14 +92,10 @@ using namespace std;
 //#define DEBUGDEAM //to print deamination scores
 //#define DEBUGHCOMPUTE
 //#define DEBUGCOMPUTELLGENO
-//#define DEBUGCOMPUTELL
-//#define DEBUGCOMPUTELLEACHBASE
-//#define DEBUGPRECOMPUTEBABD 2610
 
 // #define DEBUGQUEUEDATATOWRITE
 
 // #define HETVERBOSE
-// #define DEBUGBOXINGALG
 
 //#define COVERAGETVERBOSE
 //#define DUMPTRIALLELIC //hack to remove tri-allelic, we need to account for them
@@ -198,13 +197,6 @@ bool verbose=false;
 bool outputgenol = false;
 bool tvonly=false;
 
-bool usesuggestH=false;
-double sumhsuggest=0.0;
-int    nhsuggest  =0;
-
-bool suggestH=false;
-double suggestHval;
-
 bool covcutoffs   =false;
 int  covcutoffsmin=0;
 int  covcutoffsmax=MAXCOV;
@@ -281,9 +273,8 @@ long double pdfRateForPoissonCov;
 //         : y + log1pl( expl( x-y ) )  ;
 // }
 
-//for gradient descent
-long double alpha=1.0e-9;
-long double beta =0.5;
+//upper limit for the rate of heterozygosity of a window
+#define MAXHETRATE (0.1)
 
 long double randomPMismatch4Bases =  ( (long double)(3) ) /  ( (long double)(4) );  // 3/4
 long double randomPMatch4Bases    =  1.0-randomPMismatch4Bases;                     // 1/4
@@ -340,7 +331,7 @@ vector<int> genoPriority (10,0);
 
 
 
-int    timeThreadSleep =    10;
+int    timeThreadSleep =     1;
 int    timeSleepWrite  =    1;
 
 bool      readDataDone = false;
@@ -1011,10 +1002,10 @@ void initLikelihoodScores(){
 			    //0.5 since this is the prior prob of having sampled a given chromosome
 			    // m=correctly mapped
 			    // P[bObs|bTheo] =  P[bObs|bTheo,m]  P[m] + P[bObs|bTheo,!m]  P[!m] 
-			    toAddForBaseQual.p[bTheo][bObs] = logl(0.5 * 
-								   (likeMatchProbMap[mq]    * toAddForBaseQual_.p[bTheo][bObs] + 
-								    likeMismatchProbMap[mq] * defaultDNAFragmentLength[L][l].f[bObs])
-								   );  
+			    //not on a log scale, computeBaBdLikelihood() adds and multiplies these
+			    toAddForBaseQual.p[bTheo][bObs] = 0.5 * 
+				(likeMatchProbMap[mq]    * toAddForBaseQual_.p[bTheo][bObs] + 
+				 likeMismatchProbMap[mq] * defaultDNAFragmentLength[L][l].f[bObs]);
 			    //toAddForBaseQual3p.p[bTheo][bObs] = logl(0.5 * (likeMatchProbMap[mq]*toAddForBaseQual3p_.p[bTheo][bObs] + likeMismatchProbMap[mq] * defaultDNAFragmentLength[L][l].f[bObs]defaultDNA3p[l].f[bObs]) );
 						
 			}//for each bObs
@@ -1067,11 +1058,11 @@ void initLikelihoodScores(){
 			    long double s=0;//sum of probs
 
 			    for(int nuc2=0;nuc2<4;nuc2++){
-				cerr<<2*exp(length2pos2mpq2bsq2submatrix[L][l]->at(mq)[q].p[nuc1][nuc2])<<"\t";
+				cerr<<2*length2pos2mpq2bsq2submatrix[L][l]->at(mq)[q].p[nuc1][nuc2]<<"\t";
 				//cerr<<2*exp(length2pos2mpq2bsq2submatrix[L][l][mq][q].p[nuc1][nuc2])<<"\t";
 				//length2pos2mpq2bsq2submatrix[L][l]->at(mq)
 				//toAddForBaseQual5p.p[nuc1][nuc2]<<"\t";
-				s+=exp( length2pos2mpq2bsq2submatrix[L][l]->at(mq)[q].p[nuc1][nuc2] );
+				s+=length2pos2mpq2bsq2submatrix[L][l]->at(mq)[q].p[nuc1][nuc2];
 			    }
 
 			    cerr<<"\tsum="<<s<<endl;
@@ -1200,230 +1191,100 @@ void deleteLikelihoodScores(){
 
 
 
-//! A method to compute the prior prob.  for each genotype
+//! A method to compute the part of the prior prob. for each genotype which does not depend on h
 /*!
-   This method is called by the computeLL to compute the prior prob. for each genotype
-   
-   \param h : The heterozygosity rate
-
+   The prior prob. of the ancestral base ba and the derived base bd is:
+          priorWeights.p[ba][bd] * (1-h)   if ba==bd
+          priorWeights.p[ba][bd] *    h    otherwise
 */
-
-inline void computePriorMatrix(long double h,
-			       diNucleotideProb * priorGenotype,
-			       // diNucleotideProb * priorGenotypeProb,
-			       // diNucleotideProb * priorGenotypeProbD,
-			       diNucleotideProb * priorGenotypeD1,
-			       diNucleotideProb * priorGenotypeD2){
+inline void computePriorWeights(diNucleotideProb * priorWeights){
 
     for(int ba=0;ba<4;ba++){//ancestral base
-
 	for(int bd=0;bd<4;bd++){//derived base
 	    if(ba == bd){
-		//priorGenotype.p[ba][bd]     = dnaDefaultBases.f[ba]  *    (1.0-h);
-		priorGenotype->p[ba][bd]       = logl(dnaDefaultBases.f[ba])  +    logl(1.0-h);
-		
-		//                                     DER( k*(1-h) ) = -k
-		// priorGenotypeProb->p[ba][bd]   =      dnaDefaultBases.f[ba]   *        (1.0-h);
-		// priorGenotypeProbD->p[ba][bd]  =      dnaDefaultBases.f[ba]   *        (   -1.0);		    
-		//priorGenotypeD1->p[ba][bd]     = 1/( (h-1.0)*( (dnaDefaultBases.f[ba])  +  logl(1.0-h) ));
-		priorGenotypeD1->p[ba][bd]     = 1/( (h-1) );               // d/dh(log(1 - h)) = 1/(h - 1)
-		priorGenotypeD2->p[ba][bd]     = -1.0/( powl( (1-h),2) ); // d^2/dh^2(log(1 - h)) = -1/(1 - h)^2
-
-		
-		//cerr<<"ACGT"[ba]<<"\t"<<"ACGT"[bd]<<"\t"<<dnaDefaultBases.f[ba]<<" X "<<(1.0-h)<<endl;
+		priorWeights->p[ba][bd] = dnaDefaultBases.f[ba];
 	    }else{//mutation
 		if( (ba%2)==(bd%2) ){//transition
-		    //priorGenotype->p[ba][bd] = dnaDefaultBases.f[ba]  *  ( (h) * (TStoTVratio/(TStoTVratio+1.0)) );
-		    
-		    //                                     DER( k*(h) ) = k
-		    // priorGenotypeProb->p[ba][bd]     =      dnaDefaultBases.f[ba]   *         (h) * (TStoTVratio/(TStoTVratio+1.0))     ;
-		    // priorGenotypeProbD->p[ba][bd]    =      dnaDefaultBases.f[ba]   *         1.0 * (TStoTVratio/(TStoTVratio+1.0))     ;
-		    if(tvonly){
-			priorGenotype->p[ba][bd]         = logl(dnaDefaultBases.f[ba])  +   logl(  0   );
-			priorGenotypeD1->p[ba][bd]       = 0;
-			priorGenotypeD2->p[ba][bd]       = 0;
-		    }else{
-			priorGenotype->p[ba][bd]         = logl(dnaDefaultBases.f[ba])  +   logl( (h) * (TStoTVratio/(TStoTVratio+1.0))     );
-			priorGenotypeD1->p[ba][bd]       = 1/(  h );// (d)/(dh)( log(c h) ) = 1/h
-			priorGenotypeD2->p[ba][bd]       = -1.0/(  powl(h,2) ); //d^2/dh^2(log(h)) = -1/h^2			
-		    }
-
-		    
-		    //cerr<<"ACGT"[ba]<<"\t"<<"ACGT"[bd]<<"\t"<<dnaDefaultBases.f[ba]<<" X "<< ( (h) * (TStoTVratio/(TStoTVratio+1.0)) )<<endl; 
-		}else{//transversion
-
-
-		    //                                     DER( k*(h) ) = k
-		    // priorGenotypeProb->p[ba][bd]  =      dnaDefaultBases.f[ba]   *       ( (h) * ((        1.0/(TStoTVratio+1.0)) /2.0));
-		    // priorGenotypeProbD->p[ba][bd] =      dnaDefaultBases.f[ba]   *       ( 1.0 * ((        1.0/(TStoTVratio+1.0)) /2.0));
-		    //priorGenotype->p[ba][bd] = dnaDefaultBases.f[ba]  * (( (h) * (        1.0/(TStoTVratio+1.0)) )/2.0);
-		    if(tvonly){
-			priorGenotype->p[ba][bd]      = logl(dnaDefaultBases.f[ba])  +   logl( (h) * (         1.0/2.0  ));
-			priorGenotypeD1->p[ba][bd]   = 1/h; // (d)/(dh)( log(c h) ) = 1/h
-			priorGenotypeD2->p[ba][bd]   = -1.0/( powl(h,2) ); // d^2/dh^2(log(h)) = -1/h^2
-		    }else{
-			priorGenotype->p[ba][bd]      = logl(dnaDefaultBases.f[ba])  +   logl( (h) * ((        1.0/(TStoTVratio+1.0)) /2.0));
-			priorGenotypeD1->p[ba][bd]   = 1/h; // (d)/(dh)( log(c h) ) = 1/h
-			priorGenotypeD2->p[ba][bd]   = -1.0/( powl(h,2) ); // d^2/dh^2(log(h)) = -1/h^2
-		    }
-		    //cerr<<"ACGT"[ba]<<"\t"<<"ACGT"[bd]<<"\t"<<dnaDefaultBases.f[ba]<<" X "<< ( (h) * (        1.0/(TStoTVratio+1.0)) )/2.0<<endl; 
+		    if(tvonly)
+			priorWeights->p[ba][bd] = 0.0;
+		    else
+			priorWeights->p[ba][bd] = dnaDefaultBases.f[ba] * (TStoTVratio/(TStoTVratio+1.0));
+		}else{//transversion, there are 2 of them for each ancestral base
+		    if(tvonly)
+			priorWeights->p[ba][bd] = dnaDefaultBases.f[ba] * (1.0/2.0);
+		    else
+			priorWeights->p[ba][bd] = dnaDefaultBases.f[ba] * ((1.0/(TStoTVratio+1.0))/2.0);
 		}
 	    }
+	}
+    }
+
+}//END computePriorWeights
+
+
+//! A method to compute the log of the prior prob. for each genotype
+/*!
+   \param h : The heterozygosity rate
+*/
+inline void computePriorMatrix(const long double h,
+			       diNucleotideProb * priorGenotype){
+
+    diNucleotideProb priorWeights;
+    computePriorWeights(&priorWeights);
+
+    for(int ba=0;ba<4;ba++){//ancestral base
+	for(int bd=0;bd<4;bd++){//derived base
+	    if(ba == bd)
+		priorGenotype->p[ba][bd] = logl( priorWeights.p[ba][bd] ) + logl(1.0-h);
+	    else
+		priorGenotype->p[ba][bd] = logl( priorWeights.p[ba][bd] ) + logl(h);
 	}
     }
 
 }//END computePriorMatrix
 
 
+//! A method to compute the likelihood of the reads at a position given each pair of ancestral/derived bases
+/*!
+   Computes \prod_{fragment} P(D|ba,bd), a fragment can come from either chromosome:
+       P(D|ba,bd) = 0.5*P(D|ba) + 0.5*P(D|bd)
+   The 0.5 is already in length2pos2mpq2bsq2submatrix. This is symmetric in ba and bd, hence
+   10 products are sufficient for the 16 pairs.
 
+   The products are not on a log scale. There are at most MAXCOV fragments and, as the mapping
+   quality is capped at MAXMAPPINGQUAL, each contributes about 1e-5 or more: the product stays
+   above 1e-250, which can be represented even where a long double is no larger than a double.
+*/
+inline void computeBaBdLikelihood(const vector<singleRead> & readsVec,
+				  long double babdLikelihood[4][4]){
 
+    for(int ba=0;ba<4;ba++)
+	for(int bd=ba;bd<4;bd++)
+	    babdLikelihood[ba][bd] = 1.0;
 
-inline void preComputeBaBdLikelihood(const vector<positionInformation> * piForGenomicWindow, 
-				     vector<babdlikelihood> * vectorBaBdLikelihood,
-				     const unsigned int numberOfSitesInWindow){
+    for(unsigned int i=0;i<readsVec.size();i++){ //for each fragment
+	const singleRead & sr = readsVec[i];
 
-    for(unsigned int p=0;p<numberOfSitesInWindow;p++){
-	
-	babdlikelihood bblikeForGivenPos;
+	const diNucleotideProb & subMatrix = length2pos2mpq2bsq2submatrix
+	    [sr.lengthF]
+	    [sr.pos5p]->at
+	    (sr.mapq)
+	    [sr.qual];
 
-	int         babdIdx          =0;
+	long double likBase [4]; //likelihood that it comes from a given base
+	for(int b=0;b<4;b++)
+	    likBase[b] = subMatrix.p[ sr.isrv?(3-b):b ][sr.base];
 
-#ifdef DEBUGPRECOMPUTEBABD
-	bool printDEBUG = (piForGenomicWindow->at(p).posAlign==DEBUGPRECOMPUTEBABD);
-#endif
-       	
-	for(uint8_t ba=0;ba<4;ba++){//ancestral base
-	    uint8_t ba_c = 3-ba;
+	for(int ba=0;ba<4;ba++)
+	    for(int bd=ba;bd<4;bd++)
+		babdLikelihood[ba][bd] *= (likBase[ba]+likBase[bd]);
+    }
 
-	    for(uint8_t bd=0;bd<4;bd++){//derived base
-		uint8_t bd_c = 3-bd;
+    for(int ba=0;ba<4;ba++)
+	for(int bd=0;bd<ba;bd++)
+	    babdLikelihood[ba][bd] = babdLikelihood[bd][ba];
 
-				
-		long double loglikelihoodForGivenBaBd          =0.0;
-
-		
-		for(unsigned int i=0;i<piForGenomicWindow->at(p).readsVec.size();i++){ //for each fragment at pos p
-		    //Likelihood it comes from A
-		    //char bObs=piForGenomicWindow->at(p).readsVec[i].base;
-		    
-		    //#ifdef PRECOMPUTELOG
-		    long double llA; //Likelihood it comes from A
-		    long double llD; //Likelihood it comes from D
-		    // cerr<<p<<" "<<i<<" "<<int(piForGenomicWindow->at(p).readsVec[i].lengthF)<<" "<<int(piForGenomicWindow->at(p).readsVec[i].pos5p)<<" "<<int(piForGenomicWindow->at(p).readsVec[i].mapq)<<" "<<int(piForGenomicWindow->at(p).readsVec[i].qual)<<" "<<int(ba_c)<<" "<<int(piForGenomicWindow->at(p).readsVec[i].base)<<endl;
-
-#ifdef DEBUGSINGLEREAD
-		    cerr<<"name: "<<piForGenomicWindow->at(p).readsVec[i].name<<endl;
-#endif
-		    
-		    // cerr<<"1 "<<length2pos2mpq2bsq2submatrix[piForGenomicWindow->at(p).readsVec[i].lengthF].size()<<endl;
-		    // cerr<<"2 "<<length2pos2mpq2bsq2submatrix
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-		    // 	[piForGenomicWindow->at(p).readsVec[i].pos5p].size()<<endl;
-		    
-		    // cerr<<"3 "<<length2pos2mpq2bsq2submatrix
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].pos5p]
-		    // 	[piForGenomicWindow->at(p).readsVec[i].mapq].size()<<endl;
-
-
-		    // cerr<<"4 "<<length2pos2mpq2bsq2submatrix
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-        	    // 	    [piForGenomicWindow->at(p).readsVec[i].pos5p]
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].mapq]
-         	    // 	    [piForGenomicWindow->at(p).readsVec[i].qual].p[0][0]<<endl;
-
-
-		    // cerr<<"1 "<<length2pos2mpq2bsq2submatrix
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].pos5p]
-		    // 	    [piForGenomicWindow->at(p).readsVec[i].mapq]
-		    // 	[piForGenomicWindow->at(p).readsVec[i].qual].p[ba_c][piForGenomicWindow->at(p).readsVec[i].base];
-
-		    
-		    if(piForGenomicWindow->at(p).readsVec[i].isrv){
-			llA = length2pos2mpq2bsq2submatrix
-			    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-			    [piForGenomicWindow->at(p).readsVec[i].pos5p]->at
-			    (piForGenomicWindow->at(p).readsVec[i].mapq)
-			    [piForGenomicWindow->at(p).readsVec[i].qual].p[ba_c][piForGenomicWindow->at(p).readsVec[i].base];
-
-			llD = length2pos2mpq2bsq2submatrix
-			    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-			    [piForGenomicWindow->at(p).readsVec[i].pos5p]->at
-			    (piForGenomicWindow->at(p).readsVec[i].mapq)
-			    [piForGenomicWindow->at(p).readsVec[i].qual].p[bd_c][piForGenomicWindow->at(p).readsVec[i].base];
-
-		    }else{
-
-			llA = length2pos2mpq2bsq2submatrix
-			    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-			    [piForGenomicWindow->at(p).readsVec[i].pos5p]->at
-			    (piForGenomicWindow->at(p).readsVec[i].mapq)
-			    [piForGenomicWindow->at(p).readsVec[i].qual].p[ba][piForGenomicWindow->at(p).readsVec[i].base];
-
-			llD = length2pos2mpq2bsq2submatrix
-			    [piForGenomicWindow->at(p).readsVec[i].lengthF]
-			    [piForGenomicWindow->at(p).readsVec[i].pos5p]->at
-			    (piForGenomicWindow->at(p).readsVec[i].mapq)
-			    [piForGenomicWindow->at(p).readsVec[i].qual].p[bd][piForGenomicWindow->at(p).readsVec[i].base];
-		    }
-		    //cerr<<"done"<<endl;
-
-#ifdef DEBUGPRECOMPUTEBABD
-		    if(printDEBUG){
-		 
-			cout<<"ba "<<"ACGT"[ba]<<" r"<<"ACGT"[ba_c]<<" bc "<<"ACGT"[bd]<<" r"<<"ACGT"[bd_c]<<" i="<<i<<" l="<<
-			    int(piForGenomicWindow->at(p).readsVec[i].lengthF)<<" 5p="<<
-			    int(piForGenomicWindow->at(p).readsVec[i].pos5p)<<" mp="<<			   
-			    int(piForGenomicWindow->at(p).readsVec[i].mapq)<<" q="<<
-			    int(piForGenomicWindow->at(p).readsVec[i].qual)<<" b="<<"ACGT"[int(piForGenomicWindow->at(p).readsVec[i].base)]<<" "<< piForGenomicWindow->at(p).readsVec[i].isrv  <<" "<<llA<<" "<<2*exp(llA)<<" "<<llD<<" "<<2*exp(llD)<<endl;
-		
-
-		    }
-#endif
-
-
-		    // #else
-		    
-		    // 		    // //without precompute log
-		    // 		    long double llA = logl(0.5* length2pos2mpq2bsq2submatrix
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].lengthF]
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].pos5p]->at( piForGenomicWindow->at(p).readsVec[i].mapq)
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].qual].p[ba][piForGenomicWindow->at(p).readsVec[i].base]);
-
-		    // 		    //Likelihood it comes from D
-		    // 		    long double llD = logl(0.5* length2pos2mpq2bsq2submatrix
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].lengthF]
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].pos5p]->at( piForGenomicWindow->at(p).readsVec[i].mapq)
-		    // 		    			   [piForGenomicWindow->at(p).readsVec[i].qual].p[bd][piForGenomicWindow->at(p).readsVec[i].base]);
-// #endif
-		    
-    
-		       
-		    
-		    loglikelihoodForGivenBaBd += oplusnatl( llA, llD); //, adding probs of llA and llD, multiplying probabilities for each site, assuming independence, (\prod_{fragment} P(D|G))
-
-		}//END  for each fragment at pos p
-
-		//  product of (\prod_{fragment} P(D|G)) times the prior P(G) for the genotype
-		
-		bblikeForGivenPos.gl[babdIdx] = loglikelihoodForGivenBaBd;
-		
-		
-		
-
-		babdIdx++;
-	    }//END for each derived base
-	}//END for each ancestral base
-
-#ifdef DEBUGPRECOMPUTEBABD
-	if(printDEBUG){ exit(1); }
-#endif
-
-	vectorBaBdLikelihood->push_back(  bblikeForGivenPos );
-    }//END for each genomic position
-
-}//preComputeBaBdLikelihood
+}//END computeBaBdLikelihood
 
 
 
@@ -1573,283 +1434,72 @@ inline void genotypePositions(const int                   mostLikelyBaBdIdx,
 } //genotypePositions
 
 
-inline void computeLLinternal(const diNucleotideProb priorGenotype,
-			      const diNucleotideProb priorGenotypeD1,
-			      const diNucleotideProb priorGenotypeD2,
-			      const vector<babdlikelihood>      & vectorBaBdLikelihood,
-			      const vector<positionInformation> * piForGenomicWindow,
-			      const bool lastIteration,
-			      vector<PositionResult *>    * vecPositionResults,
-			      unsigned int covDist [MAXCOV+1],
-			      long double & loglikelihoodForEveryPositionForEveryBaBd,
-			      long double & loglikelihoodForEveryPositionForEveryBaBdD1,
-			      long double & loglikelihoodForEveryPositionForEveryBaBdD2){
+//! Genotypes every position of a window given its rate of heterozygosity
+inline void genotypeWindow(const vector<positionInformation> * piForGenomicWindow,
+			   const long double h,
+			   vector<PositionResult *>    * vecPositionResults){
+
+    diNucleotideProb priorGenotype;
+    computePriorMatrix(h,&priorGenotype);
+
+    vector<long double> vectorOfloglikelihoodForGivenBaBd     (16,0.0) ;
+    vector<long double> vectorOfloglikelihoodForGivenGeno     (10,0.0) ;
 
     for(unsigned int p=0;p<piForGenomicWindow->size();p++){//every genomic position
-	
+	const positionInformation & pi = piForGenomicWindow->at(p);
 
-#ifdef DEBUGCOMPUTELLEACHBASE
-	//if(p>10000 && p<11000){	    
-	cerr<<p<<"\tpos="<<piForGenomicWindow->at(p).posAlign<<"\t"<<piForGenomicWindow->at(p).readsVec.size()<<endl;
-
-	cerr<<"B\tQ\tMQ\t5p\tL"<<endl;
-
-	for(unsigned int i=0;i<piForGenomicWindow->at(p).readsVec.size();i++){
-	    cerr<<"ACGT"[piForGenomicWindow->at(p).readsVec[i].base]<<"\t"
-		<<int(piForGenomicWindow->at(p).readsVec[i].qual)<<"\t"
-		<<int(piForGenomicWindow->at(p).readsVec[i].mapq)<<"\t"
-		<<int(piForGenomicWindow->at(p).readsVec[i].pos5p)<<"\t"
-		<<int(piForGenomicWindow->at(p).readsVec[i].lengthF)<<"\t"
-		<<piForGenomicWindow->at(p).readsVec[i].isrv<<"\t"
-		//		<<piForGenomicWindow->at(p).readsVec[i].name<<"\t"
-		<<endl;	    
-	}
-	//}    
-#endif
-
-
-
-
-	// typedef vector< vector<diNucleotideProb> > mpq2bsq2submatrix;
-	
-	
-	//  // 2D: mapping quality 
-	//  // 3D: base qual
-	// vector< mpq2bsq2submatrix >  pos2mpq2BaseQual2SubMatrix5p;
-	// vector< mpq2bsq2submatrix >  pos2mpq2BaseQual2SubMatrix3p;
-	
-	// // 1D: length of fragment
-	// // 2D: pos fragment from the 5' end
-	// vector< vector< mpq2bsq2submatrix * > > length2pos2mpq2bsq2submatrix;
-	
-	//for this position
-	long double loglikelihoodForEveryBaBd          =0.0;
-	long double loglikelihoodForEveryBaBdD1        =0.0;
-	long double loglikelihoodForEveryBaBdD2        =0.0;
-
-
-	vector<long double> vectorOfloglikelihoodForGivenBaBd     (16,0.0) ;
-	vector<long double> vectorOfloglikelihoodForGivenGeno     (10,0.0) ;
+	long double babdLikelihood[4][4];
+	computeBaBdLikelihood(pi.readsVec,babdLikelihood);
 
 	long double mostLikelyBaBd    = -1.0*numeric_limits<long double>::infinity();
 	int         mostLikelyBaBdIdx = -1;
 	int         babdIdx           =  0;
 
+	for(int ba=0;ba<4;ba++){//ancestral base
+	    for(int bd=0;bd<4;bd++){//derived base
+		// (\prod_{fragment} P(D|G))*P(G)
+		vectorOfloglikelihoodForGivenBaBd[babdIdx] = logl(babdLikelihood[ba][bd]) + priorGenotype.p[ba][bd];
 
-
-
-
-	// long double sumProbForPriors             =0.0; //the derivative of the GL should be 0, just the prior
-	// long double sumDerProbForPriors          =0.0; //the derivative of the GL should be 0, just the prior
-	//if the function is log( f(x) )
-
-	long double internalFunctionD2   = 0.0; // f''(x)
-	long double internalFunctionD1   = 0.0; // f'(x)
-	long double internalFunction     = 0.0; // f(x)
-
-	for(uint8_t ba=0;ba<4;ba++){//ancestral base
-#ifdef DEBUGCOMPUTELLEACHBASE
-	    uint8_t ba_c = 3-ba;
-#endif
-	    for(uint8_t bd=0;bd<4;bd++){//derived base
-		    
-#ifdef DEBUGCOMPUTELLEACHBASE
-		uint8_t bd_c = 3-bd;
-#endif
-
-#ifdef DEBUGCOMPUTELLEACHBASE
-		//if(p>10000 && p<11000)
-		cerr<<endl<<"GENO:A="<<"ACGT"[ba]<<" ("<<"ACGT"[ba_c]<<") \tD="<<"ACGT"[bd]<<" ("<<"ACGT"[bd_c]<<")\tprior "<<expl(priorGenotype.p[ba][bd])<<endl;
-		//cerr<<int(ba)<<"\t"<<int(ba_c)<<endl;
-#endif
-		
-		long double loglikelihoodForGivenBaBdTimesPrior  =0.0;
-		long double loglikelihoodForGivenBaBdTimesPriorD1=0.0;
-		long double loglikelihoodForGivenBaBdTimesPriorD2=0.0;
-		    
-		// long double loglikelihoodForGivenBaBd          =0.0;
-
-			       	      
-		//  product of (\prod_{fragment} P(D|G)) times the prior P(G) for the genotype
-		//loglikelihoodForGivenBaBdTimesPrior = loglikelihoodForGivenBaBd + priorGenotype.p[ba][bd]; // (\prod_{fragment} P(D|G))*P(G)
-		loglikelihoodForGivenBaBdTimesPrior   = vectorBaBdLikelihood[p].gl[babdIdx] + priorGenotype.p[ba][bd]; // (\prod_{fragment} P(D|G))*P(G)
-		loglikelihoodForGivenBaBdTimesPriorD1 = 0                                   + priorGenotypeD1.p[ba][bd]; // (\prod_{fragment} P(D|G))*P(G)
-		loglikelihoodForGivenBaBdTimesPriorD2 = 0                                   + priorGenotypeD2.p[ba][bd]; // (\prod_{fragment} P(D|G))*P(G)
-		
-#ifdef DEBUGCOMPUTELLEACHBASE
-		//if(p>10000 && p<11000)
-		cerr<<"GENO:A="<<"ACGT"[ba]<<"\tD="<<"ACGT"[bd]<<"\tprior "<<expl(priorGenotype.p[ba][bd])<<"\tllForBaBD "<<loglikelihoodForGivenBaBd<<"\tllForBaBD*Prior "<<loglikelihoodForGivenBaBdTimesPrior<<" ("<<expl(loglikelihoodForGivenBaBdTimesPrior) <<")"<<" priorGenotypeProb "<<priorGenotypeProb.p[ba][bd]<<" D "<<priorGenotypeProbD.p[ba][bd]<<"\tllForEveryBaBD "<<loglikelihoodForEveryBaBd<<"\tgenoLike "<<mostLikelyBaBd<<"\tmostLikeG "<<mostLikelyBaBdIdx<<endl;
-#endif
-
-
-		//adding probabilities for each genotype
-		loglikelihoodForEveryBaBd  = oplusInitnatl( loglikelihoodForEveryBaBd , loglikelihoodForGivenBaBdTimesPrior); // \sum_{genotype} (\prod_{fragment} P(D|G))*P(G)
-		    
-		    
-		//(d^2)/(d^2h) (exp(f(h))) =  e^(f(h))f'(h) * f'(h) + e^(f(h)) f''(h) 
-		internalFunctionD2  += 
-		    expl( loglikelihoodForGivenBaBdTimesPrior )*loglikelihoodForGivenBaBdTimesPriorD1*loglikelihoodForGivenBaBdTimesPriorD1 
-		    + 
-		    expl( loglikelihoodForGivenBaBdTimesPrior )*loglikelihoodForGivenBaBdTimesPriorD2;  
-
-		//(d)/(dh)(exp(f(h))) =  e^(f(h)) *f'(h)
-		internalFunctionD1  += expl( loglikelihoodForGivenBaBdTimesPrior )*loglikelihoodForGivenBaBdTimesPriorD1;  
-
-		internalFunction    += expl( loglikelihoodForGivenBaBdTimesPrior );
-
-		    
-		// sumProbForPriors          += priorGenotypeProb.p[ba][bd];
-		// sumDerProbForPriors       += priorGenotypeProbD.p[ba][bd];
-		    
-		vectorOfloglikelihoodForGivenBaBd[babdIdx] = loglikelihoodForGivenBaBdTimesPrior ;
-
-		if(loglikelihoodForGivenBaBdTimesPrior>mostLikelyBaBd){ //finding most likely Ba Bd pair
-		    mostLikelyBaBd    = loglikelihoodForGivenBaBdTimesPrior;
+		if(vectorOfloglikelihoodForGivenBaBd[babdIdx]>mostLikelyBaBd){ //finding most likely Ba Bd pair
+		    mostLikelyBaBd    = vectorOfloglikelihoodForGivenBaBd[babdIdx];
 		    mostLikelyBaBdIdx = babdIdx;
 		}
-		
-#ifdef DEBUGCOMPUTELL
-		//if(p>10000 && p<11000)
-		//cerr<<endl<<"---------------------------------------------------------------------------------"<<endl;
-#endif
 		babdIdx++;
 	    }//END for each derived base
 	}//END for each ancestral base
 
-	//The derivative for the log( exp(p1) + exp(p2) +...exp(p10) ) is
-	//
-	//             der( exp(p1) + exp(p2) +...exp(p10) )
-	//             -----------------------------------
-	//                ( exp(p1) + exp(p2) +...exp(p10) )
-	loglikelihoodForEveryBaBdD1 +=  ( internalFunctionD1 / internalFunction );  
-	//loglikelihoodForEveryBaBdD1 +=  ( sumNumerator / sumDenominator);  
-	//loglikelihoodForEveryBaBdD1 +=  ( sumDerProbForPriors/sumProbForPriors);  
-	    
-	//If the function is log( f(x) ) where f(x) (called internalFunction) is the likelihood function then
-	//  d/dx log( f(x) ) = f'(x) / f(x)
-	//  and 
-	//  d^2/d^2x log( f(x) ) = [f''(x) f(x) + f'(x)^2 ] / [ f(x) ]^2
-	loglikelihoodForEveryBaBdD2 +=  ( internalFunctionD2 * internalFunction - powl(internalFunctionD1,2) ) / powl( internalFunction , 2 );
+	PositionResult * pr=new PositionResult();
 
-#ifdef DEBUGCOMPUTELL	
-	//if(p>10000 && p<11000)
-	//cerr<<endl<<"---------------------------------------------------------------------------------"<<endl;
-#endif
+	pr->refB   =     pi.refBase;
+	pr->pos    =     pi.posAlign;
+	pr->avgMQ  =     pi.avgMQ;
 
+	for(int n=0;n<4;n++)
+	    pr->baseC[n] = pi.baseC[n];
 
-	//////////////////////////////////////////////////////
-	// BEGIN GENOTYPING
-	//////////////////////////////////////////////////////
-	if(lastIteration){//do it at the last iteration		
-	    if(outputgenol){
-		PositionResult * pr=new PositionResult();
+	pr->dp     = int(pi.readsVec.size());
 
-
-		pr->refB   =     piForGenomicWindow->at(p).refBase;
-		pr->pos    =     piForGenomicWindow->at(p).posAlign;
-		pr->avgMQ  =     piForGenomicWindow->at(p).avgMQ;
-
-		for(int n=0;n<4;n++)
-		    pr->baseC[n] = piForGenomicWindow->at(p).baseC[n];
-
-		pr->dp     = int(piForGenomicWindow->at(p).readsVec.size());
-	    
-		genotypePositions( mostLikelyBaBdIdx                 ,
-				   &vectorOfloglikelihoodForGivenBaBd,
-				   &vectorOfloglikelihoodForGivenGeno,
-				   pr);
-		vecPositionResults->push_back(pr);
-	    }
-	    //vecPositionResults
-
-
-		
-	    //count cov dist
-	    covDist[ piForGenomicWindow->at(p).readsVec.size() ]++;
-		
-	}
-	////////////////////////////////////////////////////
-	// END GENOTYPING
-	////////////////////////////////////////////////////
-	    
-
-
-
-
-
-	//product for each genomic position
-                                                        
-	// loglikelihoodForEveryPositionForEveryBaBd   += loglikelihoodForEveryBaBd;   // \prod_{site} \sum_{genotype} (\prod_{fragment} P(D|G))*P(G)
-	// loglikelihoodForEveryPositionForEveryBaBdD1 += loglikelihoodForEveryBaBdD1; // \prod_{site} \sum_{genotype} (\prod_{fragment} P(D|G))*P(G)
-	// loglikelihoodForEveryPositionForEveryBaBdD2 += loglikelihoodForEveryBaBdD2; // \prod_{site} \sum_{genotype} (\prod_{fragment} P(D|G))*P(G)
-
-	// \prod_{site} \sum_{genotype} (\prod_{fragment} P(D|G))*P(G)
-	//#if defined(ONLYUSECOV) || defined(ONLYUSECOVMIN) || defined(ONLYUSECOVMAX)
-	// if(piForGenomicWindow->at(p).readsVec.size() < ONLYUSECOVMIN){
-	//     continue;
-	// }
-
-	// if(piForGenomicWindow->at(p).readsVec.size() > ONLYUSECOVMAX){
-	//     continue;
-	// }
-
-	if(covcutoffs){//do not rely on coverage prior, use hard cutoffs instead
-	    
-	    if( int(piForGenomicWindow->at(p).readsVec.size()) < covcutoffsmin){
-		continue;
-	    }
-
-	    if( int(piForGenomicWindow->at(p).readsVec.size()) > covcutoffsmax){
-		continue;
-	    }
-
-	    loglikelihoodForEveryPositionForEveryBaBd   +=                                                                 loglikelihoodForEveryBaBd;
-	    loglikelihoodForEveryPositionForEveryBaBdD1 +=                                                                 loglikelihoodForEveryBaBdD1;
-	    loglikelihoodForEveryPositionForEveryBaBdD2 +=                                                                 loglikelihoodForEveryBaBdD2; 
-	}else{// do not use hard cutoffs, use coverage prior
-	    // cerr<<loglikelihoodForEveryPositionForEveryBaBd<<"\t"<<cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) <<"\t"<< loglikelihoodForEveryBaBd<<endl;
-	    // cerr<<loglikelihoodForEveryPositionForEveryBaBdD1<<"\t"<<cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) <<"\t"<< loglikelihoodForEveryBaBdD1<<endl;
-	    // cerr<<loglikelihoodForEveryPositionForEveryBaBdD2<<"\t"<<cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) <<"\t"<< loglikelihoodForEveryBaBdD2<<endl;
-
-	    loglikelihoodForEveryPositionForEveryBaBd   += cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) * loglikelihoodForEveryBaBd;
-	    loglikelihoodForEveryPositionForEveryBaBdD1 += cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) * loglikelihoodForEveryBaBdD1; 
-	    loglikelihoodForEveryPositionForEveryBaBdD2 += cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) * loglikelihoodForEveryBaBdD2; 
-	}
-	
-	//#endif
-	// loglikelihoodForEveryPositionForEveryBaBd   +=
-	//     //#ifdef CORRECTCOV
-	//     cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) *
-	//     //#endif
-	//     loglikelihoodForEveryBaBd;
-	// #ifdef DEBUGCOV
-
-	// 	    cerr<<loglikelihoodForEveryPositionForEveryBaBd<<" "<<cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() )<<" "<<loglikelihoodForEveryBaBd<<" l="<<piForGenomicWindow->at(p).readsVec.size()<<"#"<<endl;
-	// 	    if( isnan( cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) ) ){
-	// 		cerr<<piForGenomicWindow->at(p).readsVec.size()<<endl;
-	// 		exit(1);
-	// 	    }
-	// #endif
-	    
-	// 	loglikelihoodForEveryPositionForEveryBaBdD1 +=
-	// #ifdef CORRECTCOV
-	// 	    cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) *
-	// #endif
-	// 	    loglikelihoodForEveryBaBdD1; 
-	// 	loglikelihoodForEveryPositionForEveryBaBdD2 +=
-	// #ifdef CORRECTCOV
-	// 	    cov2ProbSite->at( piForGenomicWindow->at(p).readsVec.size() ) *
-	// #endif
-	// 	    loglikelihoodForEveryBaBdD2; 
-
+	genotypePositions( mostLikelyBaBdIdx                 ,
+			   &vectorOfloglikelihoodForGivenBaBd,
+			   &vectorOfloglikelihoodForGivenGeno,
+			   pr);
+	vecPositionResults->push_back(pr);
     }//END for each genomic position
 
-}
+}//genotypeWindow
 
 
 
+//! Method to estimate the rate of heterozygosity of a window
+/*!
+   The log-likelihood of the window as a function of the rate of heterozygosity h is
 
+       \sum_{site} P(coverage) * log(  \sum_{genotype} (\prod_{fragment} P(D|G))*P(G|h)  )
 
+   In a first pass over the data, the sum over the genotypes of every site is reduced to the
+   part multiplied by (1-h) and the part multiplied by h, see HetRateMLE.h. The fragments are
+   not needed after that to find the h which maximizes the likelihood.
+*/
 inline hResults computeLL(const vector<positionInformation> * piForGenomicWindow,
 			  vector<PositionResult *>    * vecPositionResults,
 			  const int threadID){
@@ -1874,6 +1524,7 @@ inline hResults computeLL(const vector<positionInformation> * piForGenomicWindow
 	hresToReturn.h            = 0;
 	hresToReturn.hLow         = 0;
 	hresToReturn.hHigh        = 0;
+	hresToReturn.errb         = 0;
 	hresToReturn.hasConverged = false;
 	
 	return hresToReturn;
@@ -1881,555 +1532,94 @@ inline hResults computeLL(const vector<positionInformation> * piForGenomicWindow
 
     
     /////////////////////////////////////////
-    //BEGIN pre-computing babdlikelihood
+    //BEGIN pre-computing the likelihoods  //
     /////////////////////////////////////////
-    vector<babdlikelihood> vectorBaBdLikelihood;
+    diNucleotideProb priorWeights;
+    computePriorWeights(&priorWeights);
+
+    HetRateMLE hetRateMLE;
+    hetRateMLE.reserve(piForGenomicWindow->size());
+
+    vector<unsigned int> covDist (MAXCOV+1,0);
+
+    for(unsigned int p=0;p<piForGenomicWindow->size();p++){//every genomic position
+	const vector<singleRead> & readsVec = piForGenomicWindow->at(p).readsVec;
+	const int                  coverage = int(readsVec.size());
+
+	covDist[coverage]++;
+
+	double weight;
+	if(covcutoffs){//do not rely on coverage prior, use hard cutoffs instead
+	    if( coverage < covcutoffsmin || coverage > covcutoffsmax )
+		continue;
+	    weight = 1.0;
+	}else{// do not use hard cutoffs, use coverage prior
+	    weight = double( cov2ProbSite->at(coverage) );
+	}
+
+	long double babdLikelihood[4][4];
+	computeBaBdLikelihood(readsVec,babdLikelihood);
+
+	long double likHom=0.0;//multiplied by (1-h)
+	long double likHet=0.0;//multiplied by h
+	for(int ba=0;ba<4;ba++){//ancestral base
+	    for(int bd=0;bd<4;bd++){//derived base
+		if(ba == bd)
+		    likHom += babdLikelihood[ba][bd]*priorWeights.p[ba][bd];
+		else
+		    likHet += babdLikelihood[ba][bd]*priorWeights.p[ba][bd];
+	    }
+	}
+
+	hetRateMLE.addSite(likHom,likHet,weight);
+    }//END for each genomic position
     
-    preComputeBaBdLikelihood(piForGenomicWindow,&vectorBaBdLikelihood,piForGenomicWindow->size());
-    
     /////////////////////////////////////////
-    //END pre-computing babdlikelihood
+    //END pre-computing the likelihoods    //
     /////////////////////////////////////////
+
+    const hetRateEstimate est = hetRateMLE.estimate(MAXHETRATE);
 
     if(verbose){
 	rc = pthread_mutex_lock(&mutexCERR);
 	checkResults("pthread_mutex_lock()\n", rc);
 
-	cerr<<"Thread#"<<threadID<<" done pre-computing computing "<<endl;
+	cerr<<"Thread#"<<threadID<<setprecision(14)<<(est.hasConverged?" converged":" did not converge")<<" after "<<est.iterations<<" iterations\th="<<est.h<<"\te="<<est.errb<<"\td/dh at 0="<<est.dldh0<<endl;
 
 	rc = pthread_mutex_unlock(&mutexCERR);
 	checkResults("pthread_mutex_unlock()\n", rc);
     }
-    //max iterations
 
-
-    int sitesPer1M=randomInt(minSegSitesPer1M,maxSegSitesPer1M);// between minSegSitesPer1M and maxSegSitesPer1M  and 1000 sites per million
-    // long double theta     = double(sitesPer1M)/double(1000000); //theta
-    // long double theta_t_1 = theta;
-    long double hp;
-    long double h=double(sitesPer1M)/double(1000000);
-
-    long double hPosD1 = double(minSegSitesPer1M)/double(1000000);//last h with lowest positive D1
-    //long double hPosD1LLD1=-1;//last h with lowest positive D1
-    bool        hPosD1init=false;//last h with lowest positive D1
-    
-    long double hNegD1 = double(maxSegSitesPer1M)/double(1000000);//last h with lowest positive D1 
-    //    long double hNegD1LLD1=-1;//last h with lowest positive D1 
-    bool        hNegD1init=false;//last h with lowest positive D1 
-
-    if(suggestH){
-	h=suggestHval;	
+    if(outputgenol){
+	//If the most likely rate is zero, every heterozygous genotype would be impossible.
+	//The likelihood is then close to exp(dldh0*h), use the average h under it instead
+	//without going above the rates expected in ROHs
+	long double hForPrior = est.h;
+	if( !(hForPrior>0) ){
+	    hForPrior = double(MAX2(minSegSitesPer1M,1))/double(1000000);
+	    if(est.atZero)
+		hForPrior = MIN2( hForPrior , (long double)(-1.0/est.dldh0) );
+	}
+	genotypeWindow(piForGenomicWindow,hForPrior,vecPositionResults);
     }
 
-
-    long double z=h;
-
-    long double alpha_ = alpha;
-    long double beta_  = beta;
-
-    //long double hLastIteration=LDBL_MAX;
-    //long double hPrecision=0.0000001;
-    long double errb;
-    long double loglikelihoodForEveryPositionForEveryBaBdP=LDBL_MAX;
-
-    bool hasConverged    = false;
-    bool lastIteration   = false;
-    bool bottomIteration = false;
-    long double deltaBottom=1.0e-11;
-
-    // long double mu ;
-
-    // //for(long double h=0.000001;h<0.001000;h+=0.0000250){
-    // //while(1){
-    // long double lambda   = 0.0000000001;
-    //long double lambdaHW  = 0.0000000001;
-
-    int iterationsMax     = 200;
-    long double loglikelihoodForEveryPositionForEveryBaBdD1ForConvergence = 100.0;//target to assess convergence
-    int iterationsGrad    = 1;
-    int iterationWithMinHRate    =  0;
-    int maxiterationWithMinHRate = 10;
-    //check jumping around min
-    int iterationWithPositiveD1  = 0;//iterations with positive first derivative
-    int iterationWithNegativeD1  = 0;//iterations with negative first derivative
-    
-    double minHRateNonROH = double(minSegSitesPer1M)/double(1000000);
-
-    unsigned int covDist [MAXCOV+1];
-    for(int i=0;i<=MAXCOV;i++){
-	covDist[i] = 0.0;
-    }
-    
-    while( iterationsGrad<iterationsMax){
-
-	//mu = 1.0 - double(3.0)/(5+double(iterationsGrad));
-
-
-	//h = (1.0+mu) * theta -  mu*theta_t_1;
-	//for(long double h=0.000001;h<0.001000;h+=0.000100){
-	//long double h=0.00000001;
-	//long double h=0.000824;
-	//long double h=0.000735;
-	//long double h=0.010000;
-	diNucleotideProb priorGenotype;
-	// diNucleotideProb priorGenotypeProb;
-	// diNucleotideProb priorGenotypeProbD;
-
-	diNucleotideProb priorGenotypeD1;
-	diNucleotideProb priorGenotypeD2;
-
-	/////////////////////////////////////////
-	//compute prior genotype matrix given h
-	/////////////////////////////////////////
-
-	computePriorMatrix(h,
-			   &priorGenotype,
-			   // &priorGenotypeProb,
-			   // &priorGenotypeProbD,
-			   &priorGenotypeD1,
-			   &priorGenotypeD2);
-
-	
-	// cerr<<setprecision(20)<<"TEST3 "<<"\tL2P="<<length2pos2mpq2bsq2submatrix[113][12]->at(37)[38].p[0][3]<<"\t"<<length2pos2mpq2bsq2submatrix[113][12]->at(37)[18].p[0][3]<<"\t"<<expl(length2pos2mpq2bsq2submatrix[113][12]->at(37)[38].p[0][3])<<"\t"<<expl(length2pos2mpq2bsq2submatrix[113][12]->at(37)[18].p[0][3])<<"\t"<<logl(0.5*length2pos2mpq2bsq2submatrix[113][12]->at(37)[38].p[0][3])<<"\t"<<logl(0.5*length2pos2mpq2bsq2submatrix[113][12]->at(37)[18].p[0][3])<<endl ;
-
-#ifdef DEBUGCOMPUTELL
-	cerr<<"h="<<h<<endl;
-	cerr<<"\t";
-	for(int ba=0;ba<4;ba++)
-	    cerr<<"ACGT"[ba]<<"\t";
-	cerr<<endl;
-	long double sumProb_=0.0;
-	for(int ba=0;ba<4;ba++){
-	    cerr<<"ACGT"[ba]<<"\t";
-	    for(int bd=0;bd<4;bd++){
-		cerr<<expl(priorGenotype.p[ba][bd])<<"\t";
-		sumProb_+=expl(priorGenotype.p[ba][bd]);
-	    }
-	    cerr<<endl;
-	}
-	cerr<<endl;
-	cerr<<"sum prior for each geno = "<<sumProb_<<endl;	   
-#endif
-
-
-	//for every position
-	long double loglikelihoodForEveryPositionForEveryBaBd          =0.0;
-	long double loglikelihoodForEveryPositionForEveryBaBdD1        =0.0;
-	long double loglikelihoodForEveryPositionForEveryBaBdD2        =0.0;
-
-
-	computeLLinternal(priorGenotype,
-			  priorGenotypeD1,
-			  priorGenotypeD2,
-			  vectorBaBdLikelihood,
-			  piForGenomicWindow,
-			  lastIteration,
-			  vecPositionResults,
-			  covDist ,
-			  loglikelihoodForEveryPositionForEveryBaBd,
-			  loglikelihoodForEveryPositionForEveryBaBdD1,
-			  loglikelihoodForEveryPositionForEveryBaBdD2	);
-        errb = 1.96/sqrt(-1.0*loglikelihoodForEveryPositionForEveryBaBdD2);
-	
-	
-	//cout<<setprecision(14)<<h<<"\t"<<loglikelihoodForEveryPositionForEveryBaBd<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD1<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD2<<"\t"<<errb<<"\t"<<(h-errb)<<"\t"<<(h+errb)<<"\t"<<hnew<<endl;
-
-	// long double hnew = h + lambda*loglikelihoodForEveryPositionForEveryBaBdD1;
-	// h=hnew;
-	// theta_t_1 = theta;
-	// theta  = h + lambda*loglikelihoodForEveryPositionForEveryBaBdD1;
-	
-	z = beta_*z + loglikelihoodForEveryPositionForEveryBaBdD1;
-	long double hnew = h + alpha_*z;
-
-
-	//Begin avoiding overshooting
-	if(loglikelihoodForEveryPositionForEveryBaBdD1>0){//in positive derivative, need to increase h
-
-	    if(hPosD1init==false){//init the positive boundary
-
-		hPosD1      =h;
-		//hPosD1LLD1  =loglikelihoodForEveryPositionForEveryBaBdD1;
-		hPosD1init  =true;
-		
-#ifdef DEBUGBOXINGALG
-		cerr<<"Thread#"<<threadID<<" found a + lower bound for h "<<h<<"  range  "<<hPosD1<<" - "<<hNegD1<<endl;
-#endif
-		
-	    }else{//was initialized, should be better, otherwise it would be blocked
-	    
-		hPosD1      =h;
-		//hPosD1LLD1  =loglikelihoodForEveryPositionForEveryBaBdD1;
-#ifdef DEBUGBOXINGALG
-		cerr<<"Thread#"<<threadID<<" found a + lower bound for h "<<h<<"  range  "<<hPosD1<<" - "<<hNegD1<<endl;
-#endif
-			    	  
-	    }
-	    
-	    if(hPosD1init && hNegD1init){//check if hnew will overshoot
-		// previous      new one
-		if(hNegD1<hnew || hnew<hPosD1  ){//wrong direction		
-
-		    long double hnewCorrect = (hPosD1 + hNegD1)/2.0;
-#ifdef DEBUGBOXINGALG
-		    cerr<<"Thread#"<<threadID<<" overshot in - with new h "<<hnew<<" not in  "<<hPosD1<<" - "<<hNegD1<<" moving instead to "<<hnewCorrect<<endl;
-#endif
-		    
-		    hnew = hnewCorrect;
-		    
-		}else{
-		    //ok
-		}		    
-	    }
-	    
-	}else{ //	if(loglikelihoodForEveryPositionForEveryBaBdD1<0){ //in negatvive derivative, need to decrease h
-
-	    if(hNegD1init==false){
-	    
-		hNegD1      =h;
-		///hNegD1LLD1  =loglikelihoodForEveryPositionForEveryBaBdD1;
-		hNegD1init  =true;
-		
-#ifdef DEBUGBOXINGALG
-		cerr<<"Thread#"<<threadID<<" found a - lower bound for h "<<h<<"  range  "<<hPosD1<<" - "<<hNegD1<<endl;
-#endif    
-			    	  	    
-	    }else{//was initialized, should be better, otherwise it would be blocked
-
-		hNegD1      =h;
-		//hNegD1LLD1  =loglikelihoodForEveryPositionForEveryBaBdD1;
-			
-#ifdef DEBUGBOXINGALG
-		cerr<<"Thread#"<<threadID<<" found a - lower bound for h "<<h<<"  range  "<<hPosD1<<" - "<<hNegD1<<endl;
-#endif
-		
-	   	    
-	    }
-
-	    if(hPosD1init && hNegD1init){//check if hnew will overshoot
-		// previous      new one
-		if(hNegD1<hnew || hnew<hPosD1  ){//wrong direction
-
-		    long double hnewCorrect = (hPosD1 + hNegD1)/2.0;
-#ifdef DEBUGBOXINGALG
-		    cerr<<"Thread#"<<threadID<<" overshot in + with new h "<<hnew<<" not in  "<<hPosD1<<" - "<<hNegD1<<" moving instead to "<<hnewCorrect<<endl;
-#endif
-		    
-		    hnew = hnewCorrect;
-		    
-		}else{
-		    //ok
-		}		    
-	    }
-	    
-	}
-	
-
-		    
-	
-	if(loglikelihoodForEveryPositionForEveryBaBdD1 > 0){
-	    iterationWithPositiveD1++;
-	}else{
-	    iterationWithNegativeD1++;
-	}
-
-
-
-	
-	
-	if(verbose){
-	    rc = pthread_mutex_lock(&mutexCERR);
-	    checkResults("pthread_mutex_lock()\n", rc);
-	    
-	    cerr<<"Thread#"<<threadID<<setprecision(14)<<"\t"<<h<<"\t"<<loglikelihoodForEveryPositionForEveryBaBd<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD1<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD2<<"\te="<<errb<<"\t"<<(h-errb)<<"\t"<<(h+errb)<<"\thnew="<<hnew<<"\tz="<<z<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdP<<"\t"<<hp<<"\t"<<alpha_<<"\t"<<beta_<<endl;
-	    
-	
-	    rc = pthread_mutex_unlock(&mutexCERR);
-	    checkResults("pthread_mutex_unlock()\n", rc);
-	}
-	
-	if(lastIteration){//was set at the previous loop
-	    break;
-	}
-	
-	//if(abs(hnew-h)<hPrecision){
-	if(fabsl(loglikelihoodForEveryPositionForEveryBaBdD1) < loglikelihoodForEveryPositionForEveryBaBdD1ForConvergence){
-
-	    if(verbose){
-		rc = pthread_mutex_lock(&mutexCERR);
-		checkResults("pthread_mutex_lock()\n", rc);
-		
-		cerr<<"Thread#"<<threadID<<" converged "<<endl;
-		
-		rc = pthread_mutex_unlock(&mutexCERR);
-		checkResults("pthread_mutex_unlock()\n", rc);
-	    }
-	    
-	    lastIteration=true;
-	    hasConverged =true;
-	    //break;
-	}
-
-	//setting h to hnew
-	if(loglikelihoodForEveryPositionForEveryBaBdP == LDBL_MAX){//if previous hadn't been set
-	    loglikelihoodForEveryPositionForEveryBaBdP = loglikelihoodForEveryPositionForEveryBaBd;
-	    hp = h;
-	    h  = hnew;
-	}else{
-	
-	    // if( loglikelihoodForEveryPositionForEveryBaBdP > loglikelihoodForEveryPositionForEveryBaBd){
-	    // 	//reject move, this is dumb because we end up re-calculating the same iteration as before
-
-	    // 	h =  hp;
-	    // 	//is 0.5 for large values of the first derivative
-	    // 	//is 0.7 at 1000
-	    // 	long double factorAlpha = 0.5+1/(expl(fabsl(loglikelihoodForEveryPositionForEveryBaBdD1)/1000)+1);
-	    // 	cout<<"reject move , reverting h to "<<hp<<"\t"<<alpha<<"\t"<<factorAlpha<<endl;
-	    // 	alpha =  alpha * factorAlpha;
-	    // 	continue;
-	    // }else{
-	    loglikelihoodForEveryPositionForEveryBaBdP = loglikelihoodForEveryPositionForEveryBaBd;
-	    hp = h;
-	    h  = hnew;
-	    //}
-	}
-
-
-	//adjusting alpha/beta
-	if(h<0){
-	    if(verbose){
-		rc = pthread_mutex_lock(&mutexCERR);
-		checkResults("pthread_mutex_lock()\n", rc);
-		
-		cerr<<"Thread#"<<threadID<<setprecision(14)<<" new proposed h is less than 0 "<<h<<"\talpha:"<<alpha_<<"\tbeta:"<<beta_<<endl;
-				
-		rc = pthread_mutex_unlock(&mutexCERR);
-		checkResults("pthread_mutex_unlock()\n", rc);
-	    }
-
-
-	    //h     = 1.0e-11;
-	    h = hp;//resetting to previous h
-	    alpha_ = alpha_*0.5;
-	    beta_  = beta_ *0.9;
-
-	    //resetting 
-	    iterationWithPositiveD1=0;
-	    iterationWithNegativeD1=0;
-
-	}else{
-
-	    if(h>0.1){
-		h     = 0.1-1.0e-11;
-		alpha_ = alpha_*0.5;
-		beta_  = beta_ *0.9;
-
-		//resetting 
-		iterationWithPositiveD1=0;
-		iterationWithNegativeD1=0;
-	    }else{
-
-		//if we spent too much on either side, reduce alpha
-		if( ((iterationWithPositiveD1+iterationWithNegativeD1 )>12 ) &&
-		    ((double(MIN2(iterationWithPositiveD1,iterationWithNegativeD1))/double(iterationWithPositiveD1+iterationWithNegativeD1))>0.25) ){ //if more than 25% of iterations are on the other side, adjust alpha
-
-		    if(verbose){
-			rc = pthread_mutex_lock(&mutexCERR);
-			checkResults("pthread_mutex_lock()\n", rc);
-			
-			cerr<<"Thread#"<<threadID<<setprecision(14)<<"\t found signs of oscillation +:"<<iterationWithPositiveD1<<"  -:"<<iterationWithNegativeD1<<" "<<h<<"\talpha:"<<alpha_<<"\tbeta:"<<beta_<<endl;
-			
-			rc = pthread_mutex_unlock(&mutexCERR);
-			checkResults("pthread_mutex_unlock()\n", rc);
-		    }
-
-		    alpha_ = alpha_*0.5;
-		    beta_  = beta_ *0.9;
-		    //resetting 
-		    iterationWithPositiveD1=0;
-		    iterationWithNegativeD1=0;
-		}else{
-
-		    //if spend too much time on one side, increase alpha
-
-		    if( ((iterationWithPositiveD1+iterationWithNegativeD1 )>12 ) &&
-			((double(MIN2(iterationWithPositiveD1,iterationWithNegativeD1))/double(iterationWithPositiveD1+iterationWithNegativeD1))<0.05) ){ //if more than 25% of iterations are on the other side, adjust alpha
-			
-			if(verbose){
-			    rc = pthread_mutex_lock(&mutexCERR);
-			    checkResults("pthread_mutex_lock()\n", rc);
-			    
-			    cerr<<"Thread#"<<threadID<<setprecision(14)<<"\t spent too much time on one side +:"<<iterationWithPositiveD1<<"  -:"<<iterationWithNegativeD1<<" "<<h<<"\talpha:"<<alpha_<<"\tbeta:"<<beta_<<endl;
-			    
-			    rc = pthread_mutex_unlock(&mutexCERR);
-			    checkResults("pthread_mutex_unlock()\n", rc);
-			}
-			
-			alpha_ = alpha_*2.0;
-			//beta_  = beta_ *0.9;
-			//resetting 
-			iterationWithPositiveD1=0;
-			iterationWithNegativeD1=0;
-		    }
-
-		    
-		}
-
-	    }
-	}
-	
-	if( h < minHRateNonROH){
-	    iterationWithMinHRate++;
-	}else{
-	    iterationWithMinHRate=0;
-	}
-
-	if(iterationWithMinHRate == maxiterationWithMinHRate ){
-	    hasConverged =true;
-	    lastIteration=true;
-
-	    if(verbose){
-		rc = pthread_mutex_lock(&mutexCERR);
-		checkResults("pthread_mutex_lock()\n", rc);
-		
-		cerr<<"Thread#"<<threadID<<setprecision(14)<<" has reached the bottom limit ("<<minHRateNonROH<<") for "<<iterationWithMinHRate<<" iterations now"<<endl;		
-		
-		rc = pthread_mutex_unlock(&mutexCERR);
-		checkResults("pthread_mutex_unlock()\n", rc);
-	    }
-
-	    //has not converged in terms of the first derivative, need to use another mean to asses the errb
-	    if(fabsl(loglikelihoodForEveryPositionForEveryBaBdD1) > loglikelihoodForEveryPositionForEveryBaBdD1ForConvergence){
-
-		if(verbose){
-		    rc = pthread_mutex_lock(&mutexCERR);
-		    checkResults("pthread_mutex_lock()\n", rc);
-		    
-		    cerr<<"Thread#"<<threadID<<setprecision(14)<<" reached bottom but first derivative did not reach close to 0"<<endl;
-		    
-		    rc = pthread_mutex_unlock(&mutexCERR);
-		    checkResults("pthread_mutex_unlock()\n", rc);
-		}
-		
-		long double h_        ;
-		
-		for(int iterationmininter=0;iterationmininter<200;iterationmininter++){
-		    h_ = h+deltaBottom;
-		    
-		    diNucleotideProb priorGenotype;
-		    diNucleotideProb priorGenotypeD1;
-		    diNucleotideProb priorGenotypeD2;
-
-		
-		    computePriorMatrix(h_,
-				       &priorGenotype,
-				       // &priorGenotypeProb,
-				       // &priorGenotypeProbD,
-				       &priorGenotypeD1,
-				       &priorGenotypeD2);
-		    
-	
-
-		
-		    long double loglikelihoodForEveryPositionForEveryBaBd_          =0.0;
-		    long double loglikelihoodForEveryPositionForEveryBaBdD1_        =0.0;
-		    long double loglikelihoodForEveryPositionForEveryBaBdD2_        =0.0;
-		    
-
-		    computeLLinternal(
-			priorGenotype,
-			priorGenotypeD1,
-			priorGenotypeD2,
-			vectorBaBdLikelihood,
-			piForGenomicWindow,
-			false,
-			vecPositionResults,
-			covDist ,
-			loglikelihoodForEveryPositionForEveryBaBd_,
-			loglikelihoodForEveryPositionForEveryBaBdD1_,
-			loglikelihoodForEveryPositionForEveryBaBdD2_	);
-
-		    if(verbose){
-			rc = pthread_mutex_lock(&mutexCERR);
-			checkResults("pthread_mutex_lock()\n", rc);
-		    
-			cerr<<"Thread#"<<threadID<<setprecision(14)<<" bottom "<<h_<<" "<<deltaBottom<<" "<<loglikelihoodForEveryPositionForEveryBaBd_<<" "<<(2.0*fabsl(loglikelihoodForEveryPositionForEveryBaBd_-loglikelihoodForEveryPositionForEveryBaBd))<<endl;
-		    
-			rc = pthread_mutex_unlock(&mutexCERR);
-			checkResults("pthread_mutex_unlock()\n", rc);
-		    }
-		    //cerr<<h_<<" "<<deltaBottom<<" "<<loglikelihoodForEveryPositionForEveryBaBd_<<" "<<(2.0*fabsl(loglikelihoodForEveryPositionForEveryBaBd_-loglikelihoodForEveryPositionForEveryBaBd))<<endl;
-		    if( (2.0*fabsl(loglikelihoodForEveryPositionForEveryBaBd_-loglikelihoodForEveryPositionForEveryBaBd)) > 3.84){
-			bottomIteration=true;
-			break;
-		    }else{
-			deltaBottom = deltaBottom*2.0;
-		    }
-		    
-		}		
-		//cout<<"h new h_ "<<h_<<endl;
-
-	    }//end if first derivative has worked
-
-	    
-
-	}
-	
-	if(iterationsGrad == (iterationsMax-2)){
-	    if(verbose){
-		rc = pthread_mutex_lock(&mutexCERR);
-		checkResults("pthread_mutex_lock()\n", rc);
-
-
-		cerr<<"Thread#"<<threadID<<" did not converge"<<endl;
-
-	    
-		rc = pthread_mutex_unlock(&mutexCERR);
-		checkResults("pthread_mutex_unlock()\n", rc);
-	    }
-	    hasConverged =false;
-	    lastIteration=true;
-	    //break;
-	}
-
-	//cout<<setprecision(14)<<h<<"\t"<<loglikelihoodForEveryPositionForEveryBaBd<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD1<<"\t"<<loglikelihoodForEveryPositionForEveryBaBdD2<<"\t"<<errb<<"\t"<<(h-errb)<<"\t"<<(h+errb)<<"\t"<<theta<<"\t"<<theta_t_1<<"\t"<<mu<<"\t"<<hLastIteration<<endl;
-
-	iterationsGrad++;	
-    }//end iteration
-
-    if(bottomIteration){
-	errb=deltaBottom;
-    }
-    
-    unsigned int covDistSum=0.0;
-    for(int i=0;i<=MAXCOV;i++){	
-	covDistSum += covDist[ i ];
-    }
-    
     long double correctionFactor=0.0;
     
     for(int i=0;i<=MAXCOV;i++){
-	correctionFactor += overestimateFactor[i] * (double(covDist[ i ])/double(covDistSum));
-	//cout<<"covDist["<<i<<"] "<<covDist[ i ]<<" overestimateFactor["<<i<<"] "<<overestimateFactor[ i ]<<" "<<correctionFactor<<endl;
+	correctionFactor += overestimateFactor[i] * (double(covDist[ i ])/double(piForGenomicWindow->size()));
     }
-    // cout<<setprecision(14)<<h<<"\t"<<correctionFactor<<"\t";
 
-    //h = h*correctionFactor;
-    //cout<<setprecision(14)<<h<<"\t"<<(h-errb)<<"\t"<<(h+errb)<<endl;
-
-    hresToReturn.h            = (h)     *correctionFactor;
-    hresToReturn.hLow         = (h-errb)*correctionFactor;
-    hresToReturn.hHigh        = (h+errb)*correctionFactor;
-    hresToReturn.errb         = errb    *correctionFactor;
-    // if(tvonly){
-    //   hresToReturn.h            =       hresToReturn.h     * (1.0+TStoTVratio); 
-    //   hresToReturn.hLow         =       hresToReturn.hLow  * (1.0+TStoTVratio); 
-    //   hresToReturn.hHigh        =       hresToReturn.hHigh * (1.0+TStoTVratio); 
-    //   hresToReturn.errb         =       hresToReturn.errb  * (1.0+TStoTVratio);       
-    // }
+    hresToReturn.h            = (est.h)         *correctionFactor;
+    hresToReturn.hLow         = (est.h-est.errb)*correctionFactor;
+    hresToReturn.hHigh        = (est.h+est.errb)*correctionFactor;
+    hresToReturn.errb         = est.errb        *correctionFactor;
     
-    hresToReturn.hasConverged = hasConverged;
+    hresToReturn.hasConverged = est.hasConverged;
 
+    //The most likely rate is zero but every rate that the HMM can consider is also within the
+    //confidence interval: there is too little data in this window. Must not be seen as a ROH
+    if(est.atZero && est.errb >= double(maxSegSitesPer1M)/double(1000000))
+	hresToReturn.hasConverged = false;
 
     return hresToReturn;
     
@@ -3832,20 +3022,6 @@ void *mainHeteroComputationThread(void * argc){
 #endif
 
     queueDataTowrite.push(dataToWrite);
-    if(usesuggestH){
-	if(queueDataTowrite.size()<10){
-	    sumhsuggest += dataToWrite->hetEstResults.h;
-	    nhsuggest  ++;
-	}
-	    
-	if(queueDataTowrite.size()==10){
-	    sumhsuggest += dataToWrite->hetEstResults.h;
-	    nhsuggest  ++;
-	    usesuggestH=true;
-	    suggestHval = (sumhsuggest / double(nhsuggest));
-	}
-
-    }
     rc = pthread_mutex_unlock(&mutexQueueToWrite);
     checkResults("pthread_mutex_unlock()\n", rc);
 
@@ -4718,43 +3894,20 @@ hmmRes runHMM(const string & outFilePrefix, const    vector<emissionUndef> & het
     //int maxChains = 100000;
     //chain 0
 
-    hmm.setHetRateForNonROH(h_i);
-    if(noROH){
-	hmm.setTransprob(0.0);
-    }else{
-	hmm.setTransprob(pT_i);
-    }
-    hmm.setNrwPerSizeChunk( (unsigned int)s_i );
-    hmm.recomputeProbsNonROH();
+    const long double hetRateROH = noROH ? (long double)(0.0) : rohmu;
+    hmm.setHetRateForROH(hetRateROH);
 
-    if(noROH){
-	hmm.setHetRateForROH(0.0);	
-    }else{
-	hmm.setHetRateForROH(rohmu);
-    }
-    hmm.recomputeProbsROH();
-    
+    //gives the same likelihood as forwardProbMissing() using hmm, only faster
+    HmmLikelihood hmmLikelihood (heteroEstResults,sizeChunk,useminmidmax,hmm.getMinSegSitesPerChunk(),hmm.getMaxSegSitesPerChunk());
+    hmmLikelihood.setTransprob(pT_i);
+    hmmLikelihood.setEmission(0,hetRateROH,(unsigned int)s_i);
+    hmmLikelihood.setEmission(1,h_i       ,(unsigned int)s_i);
 
 
     
     
-    // cerr<<".";
-    // for(unsigned int i=0;i<heteroEstResults.size();i++){
-    //  	cerr<<"obs#"<<i<<" "<<heteroEstResults[i].chrBreak<<"\t"<<heteroEstResults[i].undef<<"\t"<<heteroEstResults[i].h<<"\t"<<heteroEstResults[i].hlow<<"\t"<<heteroEstResults[i].hhigh<<"\t"<<heteroEstResults[i].weight<<"\t"<<heteroEstResults[i].sites<<endl;
-    // }
-    
-    // return 1;
-    //x_i    =  forwardProb(&hmm, emittedH , sizeChunk);
-    //cerr<<"test fwd"<<endl;
-    fbreturnVal  tmpResFWD = forwardProbMissing(&hmm,heteroEstResults,sizeChunk,useminmidmax,verbose);
-    x_i  = tmpResFWD.llik;
-    // x_i    =  forwardProbUncertaintyMissing(&hmm, heteroEstResults , sizeChunk);
-    // x_i    =  backwardProbUncertaintyMissing(&hmm, heteroEstResults , sizeChunk);
-    // cerr<<"..done"<<endl;
-    // cerr<<"x_i "<<x_i<<endl;
-    // exit(1);
-    //return 1;
-    
+    x_i  = hmmLikelihood.logLikelihood();
+
     //cout<<setprecision(10)<<"\tinitial\t"<<h_i<<"\t"<<pT_i<<"\t"<<x_i<<"\t"<<endl;
     vector<long double> hvector;
     vector<long double> pvector;
@@ -4800,21 +3953,12 @@ hmmRes runHMM(const string & outFilePrefix, const    vector<emissionUndef> & het
 	// cerr<<"old   h_i   "<<h_i<<" "<<" pT_i "<<" "<<pT_i<<" s_i  "<<s_i <<endl;
 	// cerr<<"new   h_i_1 "<<h_i_1<<" "<<" pT_i_1 "<<" "<<pT_i_1<<" s_i_1  "<<s_i_1 <<endl;
 
-	hmm.setHetRateForNonROH(h_i_1);
-	hmm.setTransprob(pT_i_1);
-	hmm.setNrwPerSizeChunk( (unsigned int)s_i_1 );
-	hmm.recomputeProbsNonROH();
-	hmm.recomputeProbsROH();
+	hmmLikelihood.setTransprob(pT_i_1);
+	hmmLikelihood.setEmission(0,hetRateROH,(unsigned int)s_i_1);
+	hmmLikelihood.setEmission(1,h_i_1     ,(unsigned int)s_i_1);
 
-	
-	//x_i_1=forwardProb(&hmm, emittedH , sizeChunk);
 	//compute new likelihood
-	//x_i_1=forwardProbUncertaintyMissing(&hmm, heteroEstResults , sizeChunk);
-	// tmpResFWD = forwardProbUncertaintyMissing(&hmm,heteroEstResults, sizeChunk,useminmidmax);
-	tmpResFWD = forwardProbMissing(&hmm,heteroEstResults, sizeChunk,useminmidmax);
- 
-	
-	x_i_1     = tmpResFWD.llik; //+logl(prior_S);
+	x_i_1     = hmmLikelihood.logLikelihood(); //+logl(prior_S);
 	//cout<<prior_S<<" "<<logl(prior_S)<<endl;
 	//	cerr<<"x_i_1 "<<x_i_1<<endl;
 	if(chain>(maxChains/4)){
@@ -5147,6 +4291,37 @@ hmmRes runHMM(const string & outFilePrefix, const    vector<emissionUndef> & het
 
 
 
+//! Percentage of the segments that are in a given state, as "mid (min,max)" over the min/mid/max HMM runs
+/*!
+  Every run is divided by its own number of segments (in+out). A run where this
+  is zero has no defined percentage and is left out, the result is NA if this is
+  the case for all runs.
+
+  \param in*  : Number of bases in the state of interest
+  \param out* : Number of bases in the state(s) to compare it to
+*/
+static string percentOfRuns(const uint64_t inMin,const uint64_t outMin,
+				const uint64_t inMid,const uint64_t outMid,
+				const uint64_t inMax,const uint64_t outMax){
+    const uint64_t in [3] = { inMin, inMid, inMax};
+    const uint64_t out[3] = {outMin,outMid,outMax};
+    vector<double> percent;
+    for(int i=0;i<3;i++){
+	if( (in[i]+out[i]) > 0)
+	    percent.push_back( 100*double(in[i])/double(in[i]+out[i]) );
+    }
+    if(percent.empty())
+	return "NA (NA,NA)";
+
+    sort(percent.begin(),percent.end());
+    const size_t n      = percent.size();
+    const double median = (percent[(n-1)/2]+percent[n/2])/2;
+
+    stringstream toreturn;
+    toreturn<<median<<" ("<<percent.front()<<","<<percent.back()<<")";
+    return toreturn.str();
+}
+
 //! Main method
 /*!
   The main:
@@ -5275,7 +4450,10 @@ int main (int argc, char *argv[]) {
     // BEGIN Parsing arguments        //
     ////////////////////////////////////
     
-    long double rohmu=0.00001;
+    const long double rohmuDefault=0.00001;
+    long double rohmu=rohmuDefault;
+    bool   rohmuAuto=false; //infer rohmu from the local het. rates
+    rohMuEstimate rohmuEst = rohMuEstimate();
     
     const string usage=string("\nThis program co-estimates heterozygosity rates (theta) and large runs of homozygosity\n")+
 	"for modern and ancient samples\n\n"+
@@ -5319,8 +4497,9 @@ int main (int argc, char *argv[]) {
 
 	"\t\t"+""  +"" +"--auto"     +"\t\t\t"    + "[file]"  +"\t\t\t"+"Use only the chromosome/scaffolds in this file   (default: use every chromosome)"+"\n"+
 	"\t\t"+""  +"" +""           +"\t\t\t"    + ""        +"\t\t\t"+"this is done to avoid including sex chromosomes in the calculation"+"\n"+
-	"\t\t"+""  +"" +"--rohmu"    +"\t\t\t"    + "[rate]"  +"\t\t\t"+"Use this value as the expected theta in ROHs   (default: "+stringify(rohmu)+")"+"\n"+
+	"\t\t"+""  +"" +"--rohmu"    +"\t\t\t"    + "[rate|auto]"  +"\t\t"+"Use this value as the expected theta in ROHs   (default: "+stringify(rohmu)+")"+"\n"+
 	"\t\t"+""  +"" +""           +"\t\t\t"    + ""        +"\t\t\t"+"be careful when using this option as it can inflate the background estimate for theta"+"\n"+
+	"\t\t"+""  +"" +""           +"\t\t\t"    + ""        +"\t\t\t"+"use \"--rohmu auto\" to infer it from the local het. rates, from the default up to --minss1M or 1/5 of the rate outside of ROHs"+"\n"+
 	"\t\t"+""  +"" +"--cov"      +"\t\t\t"    + "mincov,maxcov"+"\t\t"+"Ignore the prior probabilities on coverage, simply use these cutoffs  (default: prior probabilities are used)"+"\n"+
 	"\t\t"+""  +"" +"--seed"     +"\t\t\t"    + "[seed]"       +"\t\t\t"+"Seed for the random number generator  (default: from the wall clock)"+"\n"+
 	"\t\t"+""  +"" +"     "      +"\t\t\t"    + "      "       +"\t\t\t"+"give the seed reported in [out prefix].summary.txt to reproduce a run"+"\n"+
@@ -5450,7 +4629,12 @@ int main (int argc, char *argv[]) {
         }
 
         if( string(argv[i]) == "--rohmu"  ){
-	    rohmu=destringify<long double>(argv[i+1]);
+	    if( string(argv[i+1]) == "auto" ){
+		rohmuAuto=true;
+	    }else{
+		rohmuAuto=false;
+		rohmu=destringify<long double>(argv[i+1]);
+	    }
             i++;
             continue;
         }
@@ -5518,13 +4702,13 @@ int main (int argc, char *argv[]) {
         }
 
         if( string(argv[i]) == "--alpha"  ){
-            alpha=destringify<long double>(argv[i+1]);
+	    cerr<<"WARNING: --alpha has no effect, it was a parameter of the gradient descent that is no longer used"<<endl;
             i++;
             continue;
         }
 
         if( string(argv[i]) == "--beta"  ){
-            beta=destringify<long double>(argv[i+1]);
+	    cerr<<"WARNING: --beta has no effect, it was a parameter of the gradient descent that is no longer used"<<endl;
             i++;
             continue;
         }
@@ -6809,6 +5993,22 @@ int main (int argc, char *argv[]) {
     
     
     //exit(1);
+    if(rohmuAuto){
+	//rohmu is inferred once from the point estimates and used for the min/mid/max values alike,
+	//just like a value given by the user. If each had its own, the one for the max. values would
+	//absorb the uncertainty that these are meant to convey.
+	rohmuEst = estimateRohMu(heteroEstResults,
+				 sizeChunk,
+				 double(rohmuDefault),
+				 double(minSegSitesPer1M)/double(1000000),
+				 double(minSegSitesPer1M)/double(1000000),
+				 double(maxSegSitesPer1M)/double(1000000));
+	rohmu    = rohmuEst.rohmu;
+
+	cerr<<"Using --rohmu "<<rohmu<<" "<<rohMuStatusToString(rohmuEst.status)<<endl;
+	cerr<<"The most likely rate in ROHs was "<<rohmuEst.rohmuFit<<" with "<<rohmuEst.rohWindows<<" of the "<<rohmuEst.definedWindows<<" defined window(s) expected to be in ROHs (h outside of ROHs "<<rohmuEst.h<<" s "<<rohmuEst.s<<" p "<<rohmuEst.pTrans<<")"<<endl;
+    }
+
     cerr<<"Running HMM again to obtain global theta outside of ROHs"<<endl;
     //lower
     noROH=false;
@@ -6824,7 +6024,7 @@ int main (int argc, char *argv[]) {
     hmmRes hmmResmax=runHMM(outFilePrefix,heteroEstResults,maxChains,fracChainsBurnin,rohmu,HMMCODEMAX,noROH);
     cerr<<"max h est. "<<hmmResmax.hAvg<<" hMin "<<hmmResmax.hMin<<" hMax "<<hmmResmax.hMax<<" s "<<hmmResmax.sAvg<<" sMin "<<hmmResmax.sMin<<" sMax "<<hmmResmax.sMax<<" p avg. "<<hmmResmax.pAvg<<" pMin "<<hmmResmax.pMin<<" pMax "<<hmmResmax.pMax<<" rohS "<<hmmResmax.rohSegments<<" nonrohS "<<hmmResmax.nonrohSegments<<" unsure "<<hmmResmax.unsureSegments<<endl;
 
-    long double hAvg = MID3(  hmmResmin.hMin , hmmResmid.hMin  ,  hmmResmax.hMin );
+    long double hAvg = MID3(  hmmResmin.hAvg , hmmResmid.hAvg  ,  hmmResmax.hAvg );
     long double hMin = MIN3(  hmmResmin.hMin , hmmResmid.hMin  ,  hmmResmax.hMin );
     long double hMax = MAX3(  hmmResmin.hMax , hmmResmid.hMax  ,  hmmResmax.hMax );
 
@@ -6850,7 +6050,7 @@ int main (int argc, char *argv[]) {
     //                              //
     //////////////////////////////////
 
-    long double hAvgNOROH = MID3(  hmmResminNOROH.hMin , hmmResmidNOROH.hMin  ,  hmmResmaxNOROH.hMin );
+    long double hAvgNOROH = MID3(  hmmResminNOROH.hAvg , hmmResmidNOROH.hAvg  ,  hmmResmaxNOROH.hAvg );
     long double hMinNOROH = MIN3(  hmmResminNOROH.hMin , hmmResmidNOROH.hMin  ,  hmmResmaxNOROH.hMin );
     long double hMaxNOROH = MAX3(  hmmResminNOROH.hMax , hmmResmidNOROH.hMax  ,  hmmResmaxNOROH.hMax );
 
@@ -7124,6 +6324,7 @@ int main (int argc, char *argv[]) {
 	fileSummary <<endl;
 	fileSummary<<"Github version: "<< returnGitHubVersion(string(argv[0]),"..") <<" "<<endl;
 	fileSummary<<"Random seed: "<< randomSeed <<" (re-run with --seed "<<randomSeed<<" to reproduce)"<<endl;
+	fileSummary<<"Theta in ROHs (--rohmu): "<< rohmu <<" "<<(rohmuAuto?rohMuStatusToString(rohmuEst.status):"(not inferred, use --rohmu auto to do so)")<<endl;
 	
 	
 	fileSummary << "Genome-wide theta outside ROH:\t"<<hAvg     <<"\t"<<hMin     <<"\t"<<hMax     <<endl;
@@ -7131,66 +6332,23 @@ int main (int argc, char *argv[]) {
 	
 	//fileSummary << "\t" <<"total\tfraction in %"<<endl;
 	fileSummary << "Segments unclassified    :\t"<<MID3( hmmResmin.unsureSegments, hmmResmid.unsureSegments, hmmResmax.unsureSegments) <<" ("<<MIN3( hmmResmin.unsureSegments, hmmResmid.unsureSegments, hmmResmax.unsureSegments)<<","<<MAX3( hmmResmin.unsureSegments, hmmResmid.unsureSegments, hmmResmax.unsureSegments)<<")"<<endl;
-	double ratio1=(double(hmmResmid.unsureSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments));
-	double ratio2=MIN2(1.0,
-			   double(MIN3(hmmResmin.unsureSegments,hmmResmid.unsureSegments,hmmResmax.unsureSegments))/
-			   double(MAX3(hmmResmin.rohSegments+hmmResmin.nonrohSegments+hmmResmin.unsureSegments,
-				       hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments,
-				       hmmResmax.rohSegments+hmmResmax.nonrohSegments+hmmResmax.unsureSegments)));
-	double ratio3=MIN2(1.0,double(MAX3(hmmResmin.unsureSegments,hmmResmid.unsureSegments,hmmResmax.unsureSegments))/
-			   double(MIN3(hmmResmin.rohSegments+hmmResmin.nonrohSegments+hmmResmin.unsureSegments,
-				       hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments,
-				       hmmResmax.rohSegments+hmmResmax.nonrohSegments+hmmResmax.unsureSegments)));
-	fileSummary << "Segments unclassified (%):\t"<<100*MID3(ratio1,ratio2,ratio3)<<" ("<<100*MIN3(ratio1,ratio2,ratio3)<<","<<100*MAX3(ratio1,ratio2,ratio3)<<")" <<endl;
-
-	// fileSummary << "Segments unclassified (%):\t"<<100* (double(hmmResmid.unsureSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments))<<" ("<<
-	//   100* MIN2(1.0,
-	// 	   double(MIN3(hmmResmin.unsureSegments,hmmResmid.unsureSegments,hmmResmax.unsureSegments))/
-	// 	   double(MAX3(hmmResmin.rohSegments+hmmResmin.nonrohSegments+hmmResmin.unsureSegments,
-	// 		      hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments,
-	// 		       hmmResmax.rohSegments+hmmResmax.nonrohSegments+hmmResmax.unsureSegments)))<<","<<
-	//   100* MIN2(1.0,double(MAX3(hmmResmin.unsureSegments,hmmResmid.unsureSegments,hmmResmax.unsureSegments))/
-	// 	  double(MIN3(hmmResmin.rohSegments+hmmResmin.nonrohSegments+hmmResmin.unsureSegments,
-	// 		      hmmResmid.rohSegments+hmmResmid.nonrohSegments+hmmResmid.unsureSegments,
-	// 		      hmmResmax.rohSegments+hmmResmax.nonrohSegments+hmmResmax.unsureSegments)))<<")"
-	// 	    <<endl;
+	fileSummary << "Segments unclassified (%):\t"<<percentOfRuns(hmmResmin.unsureSegments,hmmResmin.rohSegments+hmmResmin.nonrohSegments,
+								      hmmResmid.unsureSegments,hmmResmid.rohSegments+hmmResmid.nonrohSegments,
+								      hmmResmax.unsureSegments,hmmResmax.rohSegments+hmmResmax.nonrohSegments)<<endl;
 	
 	// fileSummary << "\t"<<"total\tfraction(defined)\tfraction(total)"<<endl;
 
 	fileSummary << "Segments in ROH          :\t"      << MID3( hmmResmin.rohSegments, hmmResmid.rohSegments, hmmResmax.rohSegments)    <<" ("<<MIN3( hmmResmin.rohSegments, hmmResmid.rohSegments, hmmResmax.rohSegments)<<","<<MAX3( hmmResmin.rohSegments, hmmResmid.rohSegments, hmmResmax.rohSegments)<<")"<<endl;
-	ratio1= double(hmmResmid.rohSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments);
-	ratio2= MIN2(1.0,double(MIN3(hmmResmin.rohSegments,hmmResmid.rohSegments,hmmResmax.rohSegments))/
-		     double( MAX3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments) , (hmmResmid.rohSegments+hmmResmin.nonrohSegments) , (hmmResmax.rohSegments+hmmResmin.nonrohSegments))));
-	ratio3= MIN2(1.0,double(MAX3(hmmResmin.rohSegments,hmmResmid.rohSegments,hmmResmax.rohSegments))/
-		     double( MIN3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))));
-
-	fileSummary << "Segments in ROH(%)       :\t"      <<100*MID3(ratio1,ratio2,ratio3)<<" ("<<100*MIN3(ratio1,ratio2,ratio3)<<","<<100*MAX3(ratio1,ratio2,ratio3)<<")" <<endl;
-	// fileSummary << "Segments in ROH(%)       :\t"      <<100*double(hmmResmid.rohSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments)<<" ("<<
-	//   100*MIN2(1.0,double(MIN3(hmmResmin.rohSegments,hmmResmid.rohSegments,hmmResmax.rohSegments))/
-	// 	  double( MAX3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments) , (hmmResmid.rohSegments+hmmResmin.nonrohSegments) , (hmmResmax.rohSegments+hmmResmin.nonrohSegments))))
-	// 	    <<","<<
-	//   100*MIN2(1.0,double(MAX3(hmmResmin.rohSegments,hmmResmid.rohSegments,hmmResmax.rohSegments))/
-	// 	  double( MIN3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))))
-	//     <<")"<<endl;
+	fileSummary << "Segments in ROH(%)       :\t"      <<percentOfRuns(hmmResmin.rohSegments,hmmResmin.nonrohSegments,
+									  hmmResmid.rohSegments,hmmResmid.nonrohSegments,
+									  hmmResmax.rohSegments,hmmResmax.nonrohSegments)<<endl;
 
 	fileSummary << "Segments in non-ROH      :\t"  << MID3( hmmResmin.nonrohSegments, hmmResmid.nonrohSegments, hmmResmax.nonrohSegments) <<" ("<<MIN3( hmmResmin.nonrohSegments, hmmResmid.nonrohSegments, hmmResmax.nonrohSegments)<<","<<MAX3( hmmResmin.nonrohSegments, hmmResmid.nonrohSegments, hmmResmax.nonrohSegments)<<")"<<endl;
 
 
-	ratio1= double(hmmResmid.nonrohSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments);
-	ratio2= MIN2(1.0,double(MIN3(hmmResmin.nonrohSegments,hmmResmid.nonrohSegments,hmmResmax.nonrohSegments))/
-		     double( MAX3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))));
-	ratio3= MIN2(1.0,double(MAX3(hmmResmin.nonrohSegments,hmmResmid.nonrohSegments,hmmResmax.nonrohSegments))/
-		     double( MIN3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))));
-
-	fileSummary << "Segments in non-ROH (%)  :\t"  <<100*MID3(ratio1,ratio2,ratio3)<<" ("<<100*MIN3(ratio1,ratio2,ratio3)<<","<<100*MAX3(ratio1,ratio2,ratio3)<<")" <<endl;
-	// fileSummary << "Segments in non-ROH (%)  :\t"  <<100*double(hmmResmid.nonrohSegments)/double(hmmResmid.rohSegments+hmmResmid.nonrohSegments)<<" ("<<	    
-	//   100*MIN2(1.0,double(MIN3(hmmResmin.nonrohSegments,hmmResmid.nonrohSegments,hmmResmax.nonrohSegments))/
-	// 	  double( MAX3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))))
-	// 	    <<","<<
-	//   100*MIN2(1.0,double(MAX3(hmmResmin.nonrohSegments,hmmResmid.nonrohSegments,hmmResmax.nonrohSegments))/
-	// 	  double( MIN3( (hmmResmin.rohSegments+hmmResmin.nonrohSegments),(hmmResmid.rohSegments+hmmResmin.nonrohSegments),(hmmResmax.rohSegments+hmmResmin.nonrohSegments))))
-	// 	    <<")"<<endl;
-
+	fileSummary << "Segments in non-ROH (%)  :\t"  <<percentOfRuns(hmmResmin.nonrohSegments,hmmResmin.rohSegments,
+								      hmmResmid.nonrohSegments,hmmResmid.rohSegments,
+								      hmmResmax.nonrohSegments,hmmResmax.rohSegments)<<endl;
 
 	fileSummary << "Avg. length of ROH       :\t"      <<MID3( hmmResmin.avgLengthROHSegments, hmmResmid.avgLengthROHSegments, hmmResmax.avgLengthROHSegments)   <<" ("<<MIN3( hmmResmin.avgLengthROHSegments, hmmResmid.avgLengthROHSegments, hmmResmax.avgLengthROHSegments)<<","<<MAX3( hmmResmin.avgLengthROHSegments, hmmResmid.avgLengthROHSegments, hmmResmax.avgLengthROHSegments)<<")"<<endl;
 

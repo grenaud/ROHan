@@ -120,9 +120,6 @@ typedef struct {
     long double s[16];
 } probSubstition;
 
-typedef struct { 
-    long double gl[16];
-} babdlikelihood;
 
 typedef struct { 
     long double p[4][4];

@@ -15,7 +15,7 @@ Set the version once, in the shell you are going to run all of this in, and the 
 below can be pasted as they are:
 
 ```bash
-export V=v1.0.9
+export V=v1.1.0
 export D=rohan-$V-linux-x86_64
 ```
 
@@ -71,7 +71,8 @@ make -C testData/ test-clean
 make -C testData/ test
 ```
 
-Expect `all 20 checks passed`. A few minutes, no network needed.
+Expect `all 20 checks passed` followed by `all 22 checks passed` for the second run, which uses
+`--rohmu auto`. Takes under a minute, no network needed.
 
 Use `make -C testData/ test`, not the top-level `make test`: the top-level target depends on
 the phony `bin/rohan` and runs `make -C src/` first. That does not relink in practice, because
@@ -141,11 +142,8 @@ The `--help` line must show the `--deam5p`, `--err` and `--base` defaults pointi
 `/tmp/unpack/t.summary.txt`. It needs `testData/simulated.*`, so run `make -C testData/ test`
 first if you have not already (step 4 does it).
 
-The run takes a few minutes, and its progress bar is drawn with carriage returns, so the
-terminal looks frozen while it works — leave it alone rather than assuming it has died. It is
-single-threaded as written, which is roughly ten minutes on six windows; add `-t 4` to cut
-that down. It is checking that the packaged layout resolves, not
-the numbers, so either is fine.
+The run takes less than a minute. It is checking that the packaged layout resolves, not
+the numbers.
 
 ## 8. Tag, push the tag, publish
 
@@ -182,7 +180,7 @@ telling anyone to "upgrade" rather than "build from master".
 - [ ] master clean and pushed
 - [ ] `make -C src/ static` run
 - [ ] `file bin/rohan` says statically linked
-- [ ] `make -C testData/ test` passes 20/20
+- [ ] `make -C testData/ test` passes 20/20 and 22/22
 - [ ] `file bin/rohan` still says statically linked
 - [ ] binary committed and pushed
 - [ ] tarball built with all four data directories, stripped binary inside
